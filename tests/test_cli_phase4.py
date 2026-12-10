@@ -29,11 +29,11 @@ class CliPhase4Tests(unittest.TestCase):
             text=True,
             env=ENV,
         )
-        self.assertIn('# ANR 辅助分析报告草稿', completed.stdout)
-        self.assertIn('## 6. 保守版候选结论', completed.stdout)
-        self.assertIn('## 7. 候选因果链草稿', completed.stdout)
-        self.assertIn('## 8. 修复建议草稿（需人工确认）', completed.stdout)
-        self.assertIn('## 9. 证据时间线', completed.stdout)
+        self.assertIn('<!doctype html>', completed.stdout)
+        self.assertIn('<h2>Candidate analysis</h2>', completed.stdout)
+        self.assertIn('<h2>Evidence timeline</h2>', completed.stdout)
+        self.assertIn('ANR occurrence model', completed.stdout)
+        self.assertIn('data-copy=', completed.stdout)
 
     def test_cli_report_from_phase3_input(self) -> None:
         phase3 = analyze_normalized_package(normalize_evidence_package(extract_evidence_package(load_package_from_fixture(ROOT / 'tests/fixtures/idt_01.json'))))
@@ -48,8 +48,9 @@ class CliPhase4Tests(unittest.TestCase):
                 text=True,
                 env=ENV,
             )
-        self.assertIn('# ANR 辅助分析报告草稿', completed.stdout)
+        self.assertIn('<!doctype html>', completed.stdout)
         self.assertIn('input_dispatching_timeout', completed.stdout)
+        self.assertIn('Candidate analysis', completed.stdout)
         self.assertIn('Top Conclusion', completed.stdout)
 
     def test_cli_rejects_phase3_input_without_report_flag(self) -> None:

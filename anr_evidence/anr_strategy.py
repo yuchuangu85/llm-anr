@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any
 
+from .anrmanager_parser import classify_anr_reason
 from .constants import SUPPORTED_TYPES, TYPE_PATTERNS
 from .log_filter import DEFAULT_EVENT_LOG_TAGS, LOGCAT_SIGNAL_PATTERNS
+
+_ANCHOR_REASON_LINE_RE = re.compile(
+    r"(?:\bam_anr\b|\bAnrDumpRecord\{|\b(?:AnrManager|ActivityManager|WindowManager)\b[^:\n]*:\s*(?:Reason:|ANR in\b))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,8 @@ INPUT_LOGCAT_PATTERNS = frozenset(
         "windowmanager",
         "activitymanager",
         "waiting because the touched window has not finished processing",
+        "syncbarrier",
+        "postsyncbarrier",
         "not responding",
     }
 )
@@ -58,9 +67,9 @@ INPUT_LOGCAT_PATTERNS = frozenset(
 GENERIC_EVENT_TAGS = DEFAULT_EVENT_LOG_TAGS
 GENERIC_LOGCAT_PATTERNS = LOGCAT_SIGNAL_PATTERNS | frozenset({"anr", "timeout", "not responding", "activitymanager"})
 BROADCAST_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"broadcastqueue", "broadcast of intent", "onreceive", "goasync", "finishreceiver"})
-SERVICE_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"timeout executing service", "executing service", "foreground service", "fgs", "service timeout"})
-PROVIDER_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"contentprovider", "content provider", "provider not responding", "publishing content providers"})
-JOB_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"jobscheduler", "jobservice", "onstartjob", "onstopjob", "jobservicecontext"})
+SERVICE_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"timeout executing service", "executing service", "foreground service", "fgs", "service timeout", "shortservice", "datasync", "cachedappoptimizer"})
+PROVIDER_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"contentprovider", "content provider", "provider not responding", "publishing content providers", "cachedappoptimizer"})
+JOB_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"jobscheduler", "jobservice", "onstartjob", "onstopjob", "jobservicecontext", "setnotification", "user-initiated"})
 WATCHDOG_LOGCAT_PATTERNS = GENERIC_LOGCAT_PATTERNS | frozenset({"watchdog", "swt", "system_server", "blocked in handler", "monitor checker"})
 
 ANR_TYPE_STRATEGIES: dict[str, AnrTypeStrategy] = {
@@ -227,6 +236,45 @@ ANR_TYPE_STRATEGIES: dict[str, AnrTypeStrategy] = {
 }
 
 
+def infer_anr_type_from_anchor_lines(sources: dict[str, Any]) -> tuple[list[str], int]:
+    """Extract canonical ANR types from explicit anchor/reason lines.
+
+    Returns ``(sorted_unique_types, total_matched_anchor_lines)``. Focusing on
+    authoritative ANR lines prevents routine logcat words (e.g. ``service`` or
+    ``watchdog``) and wrapped reasons (``Input dispatching timed out
+    (Application does not have a focused window)``) from collapsing a clear
+    incident into ``unknown`` or ``ambiguous_type``.
+    """
+    matched_types: set[str] = set()
+    hits = 0
+    for source_kind in ("event_log", "logcat"):
+        content = (sources.get(source_kind) or {}).get("content", "")
+        if not content:
+            continue
+        for line in content.splitlines():
+            if not _ANCHOR_REASON_LINE_RE.search(line):
+                continue
+            classified = classify_anr_reason(line)
+            if classified != "unknown":
+                matched_types.add(classified)
+                hits += 1
+    return sorted(matched_types), hits
+
+
+def _narrow_wrapped_input_matches(matched: list[str], sources: dict[str, Any]) -> list[str]:
+    """Resolve wrapped no-focus-window strings that also mention input dispatch."""
+    if set(matched) != {"no_focus_window", "input_dispatching_timeout"}:
+        return matched
+    input_patterns = TYPE_PATTERNS["input_dispatching_timeout"]
+    no_focus_patterns = TYPE_PATTERNS["no_focus_window"]
+    for source in sources.values():
+        for raw_line in (source.get("content", "") or "").splitlines():
+            lower = raw_line.lower()
+            if any(p in lower for p in input_patterns) and not any(p in lower for p in no_focus_patterns):
+                return matched
+    return ["no_focus_window"]
+
+
 def infer_anr_type(package: dict[str, Any], explicit_type: str | None = None) -> str:
     """Infer the best-known ANR type without running the full extraction pipeline."""
 
@@ -235,13 +283,26 @@ def infer_anr_type(package: dict[str, Any], explicit_type: str | None = None) ->
     provided_type = package.get("provided_type")
     if provided_type in SUPPORTED_TYPES:
         return str(provided_type)
+    sources = package.get("sources", {}) or {}
+    anchor_types, _ = infer_anr_type_from_anchor_lines(sources)
+    if len(anchor_types) == 1:
+        return anchor_types[0]
+    if len(anchor_types) > 1:
+        return "unknown"
     scores = {anr_type: 0 for anr_type in TYPE_PATTERNS}
-    for source in package.get("sources", {}).values():
+    for source in sources.values():
         content = source.get("content", "").lower()
         for anr_type, patterns in TYPE_PATTERNS.items():
             scores[anr_type] += sum(content.count(pattern) for pattern in patterns)
     matched = [anr_type for anr_type, score in scores.items() if score > 0]
+    matched = _narrow_wrapped_input_matches(matched, sources)
     return matched[0] if len(matched) == 1 else "unknown"
+
+
+def strategy_for_anr_type(anr_type: str | None, fallback: AnrTypeStrategy | None = None) -> AnrTypeStrategy:
+    if anr_type and anr_type in ANR_TYPE_STRATEGIES and anr_type != "unknown":
+        return ANR_TYPE_STRATEGIES[anr_type]
+    return fallback or ANR_TYPE_STRATEGIES["unknown"]
 
 
 def strategy_for_package(package: dict[str, Any], explicit_type: str | None = None) -> AnrTypeStrategy:

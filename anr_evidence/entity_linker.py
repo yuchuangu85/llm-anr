@@ -45,6 +45,39 @@ class EntityMap:
     uids: frozenset[str]
     refs_by_entity: dict[str, list[EntityRef]] = field(default_factory=dict)
     refs_by_source: dict[str, list[EntityRef]] = field(default_factory=dict)
+    process_by_pid: dict[str, str] = field(default_factory=dict)
+
+
+def extract_trace_process_map(trace_content: str) -> dict[str, str]:
+    """Map each ``----- pid N`` section in trace content to its ``Cmd line:`` process name."""
+    mapping: dict[str, str] = {}
+    current_pid: str | None = None
+    for line in trace_content.splitlines():
+        m_pid = TRACE_PID_RE.search(line)
+        if m_pid:
+            current_pid = m_pid.group("pid")
+            continue
+        if current_pid and current_pid not in mapping:
+            m_proc = TRACE_PROCESS_RE.search(line)
+            if m_proc:
+                mapping[current_pid] = m_proc.group("process").strip()
+    return mapping
+
+
+def _compile_entity_pattern(term: str, etype: str) -> re.Pattern[str]:
+    escaped = re.escape(term)
+    if etype == "process_name":
+        return re.compile(rf"(?<![A-Za-z0-9_.]){escaped}(?![A-Za-z0-9_.])")
+    if etype == "uid":
+        return re.compile(rf"(?:\buid[=:\s]*|\bu0a|\[)\s*{escaped}\b", re.IGNORECASE)
+    if len(term) <= 2:
+        # Short numeric PIDs/TIDs must appear in explicit PID/TID/header slots,
+        # never inside HH:MM:SS.mmm timestamps.
+        return re.compile(
+            rf"(?:(?:\b(?:pid|tid|sysTid|thread)\s*[=:\s]\s*)|(?:\[\s*\d+\s*,\s*)){escaped}\b",
+            re.IGNORECASE,
+        )
+    return re.compile(rf"(?<![\d.:xA-Fa-f]){escaped}(?![\d.:A-Fa-f])")
 
 
 def extract_trace_entities(
@@ -92,6 +125,7 @@ def build_entity_map(
     trace_content = trace_src.get("content", "")
 
     process_name, pids, tids = extract_trace_entities(trace_content)
+    process_by_pid = extract_trace_process_map(trace_content)
 
     # Also extract PIDs from logcat and kernel via pattern matching
     if trace_preprocessed:
@@ -122,7 +156,12 @@ def build_entity_map(
     for uid in list(uids)[:20]:  # cap UIDs
         search_terms[uid] = "uid"
 
-    # Cross-reference across all sources
+    # Cross-reference across all sources with boundary-aware matching so short
+    # numeric IDs (e.g. uid=0 or tid=12) do not match timestamps or hex values.
+    compiled_terms = {
+        term: (etype, _compile_entity_pattern(term, etype))
+        for term, etype in search_terms.items()
+    }
     refs_by_entity: dict[str, list[EntityRef]] = {v: [] for v in search_terms}
     refs_by_source: dict[str, list[EntityRef]] = {
         "trace": [],
@@ -135,8 +174,8 @@ def build_entity_map(
         src = sources.get(source_kind, {})
         content = src.get("content", "")
         for line_index, line in enumerate(content.splitlines()):
-            for term, etype in search_terms.items():
-                if term in line:
+            for term, (etype, pattern) in compiled_terms.items():
+                if pattern.search(line):
                     ref = EntityRef(
                         entity_type=etype,
                         entity_value=term,
@@ -155,6 +194,7 @@ def build_entity_map(
         uids=frozenset(uids),
         refs_by_entity=refs_by_entity,
         refs_by_source=refs_by_source,
+        process_by_pid=process_by_pid,
     )
 
 

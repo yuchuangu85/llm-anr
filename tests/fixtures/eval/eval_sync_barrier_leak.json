@@ -1,0 +1,35 @@
+{
+  "id": "eval-sync-barrier-leak",
+  "description": "Input dispatching timeout with main thread idle in nativePollOnce while MessageQueue has a suspected leaked SyncBarrier.",
+  "package": {
+    "package_id": "EVAL-SYNC-BARRIER",
+    "sources": {
+      "event_log": {
+        "path": "events.log",
+        "content": "08-21 18:00:05.000  1674  2963 I am_anr  : [0,8300,com.demo.ui,1,Input dispatching timed out (Waiting to send non-key event because the touched window has not finished processing certain input events)]"
+      },
+      "trace": {
+        "path": "trace.txt",
+        "content": "08-21 18:00:05.100 ----- pid 8300 -----\nCmd line: com.demo.ui\n\"main\" prio=5 tid=1 Native\n  | sysTid=8300 nice=0\n  | state=S schedstat=( 9000000 10000000 40 ) utm=0 stm=0 core=0 HZ=100\n  native: #00 pc 00012345  /system/lib64/libc.so (__epoll_pwait+8)\n  at android.os.MessageQueue.nativePollOnce(Native method)\n  at android.os.Looper.loopOnce(Looper.java:174)"
+      },
+      "logcat": {
+        "path": "logcat.txt",
+        "content": "08-21 18:00:01.200  8300  8300 W MessageQueue: postSyncBarrier token=42 target=null barrier=42\n08-21 18:00:05.200  1674  2963 I AnrManager: CPU usage from 5000ms to 0ms ago:\n08-21 18:00:05.200  1674  2963 I AnrManager:   2% 8300/com.demo.ui: 1% user + 1% kernel\n08-21 18:00:05.200  1674  2963 I AnrManager: 18% TOTAL: 12% user + 6% kernel\n08-21 18:00:05.210  1674  2963 I AnrManager: dumpAnrDebugInfo end: AnrDumpRecord{ Input dispatching timed out (Waiting to send non-key event) ProcessRecord{8300:com.demo.ui/u0a150} }"
+      }
+    }
+  },
+  "expected": {
+    "packageNameFilter": "com.demo.ui",
+    "expectedAnrType": "input_dispatching_timeout",
+    "requiredHintIds": [
+      "SYNC_BARRIER_SUSPECTED",
+      "NATIVE_POLL_IDLE_LIKELY",
+      "ANR_REASON_CLASSIFIED"
+    ],
+    "forbiddenHintIds": [
+      "NATIVE_POLL_BUT_BUSY",
+      "DEADLOCK_CYCLE"
+    ],
+    "primaryRootCauseHintId": "SYNC_BARRIER_SUSPECTED"
+  }
+}

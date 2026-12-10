@@ -139,15 +139,128 @@ def _promote(confidence: str) -> str:
     return _CONFIDENCE_LADDER[min(idx + 1, len(_CONFIDENCE_LADDER) - 1)]
 
 
-def _scan_for_match(text: str | None, regexes: Iterable[str]) -> str | None:
+_PROCESS_SCOPED_HINTS = frozenset({
+    "MAIN_BINDER_WAIT_REPLY",
+    "MAIN_GC_PAUSED",
+    "MAIN_SP_APPLY_WAIT",
+    "MAIN_RENDER_WAIT_FENCE",
+    "NATIVE_POLL_BUT_BUSY",
+    "NATIVE_POLL_AMBIGUOUS",
+    "MAIN_DB_BLOCKED",
+    "MAIN_NETWORK_BLOCKED",
+    "MAIN_JUC_LOCK_WAIT",
+    "MAIN_COROUTINE_RUN_BLOCKING",
+    "MAIN_NATIVE_FUTEX_WAIT",
+})
+_THREADTIME_PID_TAG_RE = re.compile(
+    r"^\s*(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(?:\S+\s+)?(?P<pid>\d+)\s+\d+\s+[VDIWEFA]\s+(?P<tag>[^\s:]+)"
+)
+_GLOBAL_SYSTEM_TAGS = frozenset({
+    "watchdog",
+    "surfaceflinger",
+    "inputdispatcher",
+    "activitymanager",
+    "anrmanager",
+    "windowmanager",
+    "lowmemorykiller",
+    "lmkd",
+})
+_PKG_MENTION_RE = re.compile(r"\b(?:com|org|net|io|android|androidx)\.[a-z0-9_]+(?:\.[a-z0-9_]+)+\b")
+
+
+def _line_in_entity_scope(
+    line: str,
+    *,
+    target_pid: str | None,
+    target_package: str | None,
+) -> bool:
+    """Return True if *line* belongs to the target process or a global system observer."""
+    if not target_pid and not target_package:
+        return True
+    if target_package and target_package in line:
+        return True
+    header = _THREADTIME_PID_TAG_RE.match(line)
+    if header:
+        tag = header.group("tag").lower()
+        if tag in _GLOBAL_SYSTEM_TAGS:
+            return True
+        if target_pid:
+            return header.group("pid") == target_pid
+    if target_package:
+        mentioned = _PKG_MENTION_RE.findall(line)
+        if mentioned and all(pkg != target_package and not pkg.startswith(("android.", "androidx.")) for pkg in mentioned):
+            return False
+    return True
+
+
+def _scan_for_match(
+    text: str | None,
+    regexes: Iterable[str],
+    *,
+    target_pid: str | None = None,
+    target_package: str | None = None,
+    scoped: bool = False,
+) -> str | None:
     if not text:
         return None
+    if not scoped or (not target_pid and not target_package):
+        for pattern in regexes:
+            try:
+                if re.search(pattern, text, re.IGNORECASE):
+                    return pattern
+            except re.error:
+                continue
+        return None
+    compiled: list[tuple[str, re.Pattern[str]]] = []
     for pattern in regexes:
         try:
-            if re.search(pattern, text, re.IGNORECASE):
-                return pattern
+            compiled.append((pattern, re.compile(pattern, re.IGNORECASE)))
         except re.error:
             continue
+    for line in text.splitlines():
+        if not _line_in_entity_scope(line, target_pid=target_pid, target_package=target_package):
+            continue
+        for pattern, regex in compiled:
+            if regex.search(line):
+                return pattern
+    return None
+
+
+_NATIVE_POLL_BUSY_LOGCAT_REGEXES: tuple[str, ...] = (
+    r"Choreographer.*Skipped\s+\d+\s+frames",
+    r"Slow\s+operation:\s+.*Looper",
+    r"Slow\s+message:\s+",
+    r"BlockGuard.*disk",
+)
+
+
+def _valid_anrmanager_target_cpu_pct(
+    anrmanager_summary: dict[str, Any] | None,
+    target_package: str | None,
+) -> float | None:
+    """Return target process window CPU% only when the AnrManager window is non-degenerate."""
+    if not anrmanager_summary or not target_package:
+        return None
+    windows = anrmanager_summary.get("cpuWindows") or []
+    best_pct: float | None = None
+    for win in windows:
+        from_ms = win.get("fromMsAgo")
+        to_ms = win.get("toMsAgo")
+        if from_ms is not None and to_ms is not None and from_ms == to_ms:
+            continue  # 0ms degenerate CPU sampling window
+        for proc in win.get("processes") or []:
+            if proc.get("processName") == target_package:
+                pct = float(proc.get("totalPct", 0.0) or 0.0)
+                if best_pct is None or pct > best_pct:
+                    best_pct = pct
+    if best_pct is not None:
+        return best_pct
+    cpu_window = anrmanager_summary.get("cpuWindow")
+    if cpu_window and cpu_window.get("fromMsAgo") == cpu_window.get("toMsAgo"):
+        return None
+    for proc in anrmanager_summary.get("cpuTopProcesses") or []:
+        if proc.get("processName") == target_package:
+            return float(proc.get("totalPct", 0.0) or 0.0)
     return None
 
 
@@ -157,6 +270,9 @@ def fuse_cross_source_evidence(
     logcat_text: str | None = None,
     event_log_text: str | None = None,
     kernel_log_text: str | None = None,
+    anrmanager_summary: dict[str, Any] | None = None,
+    target_package: str | None = None,
+    target_pid: str | int | None = None,
 ) -> list[dict[str, Any]]:
     """Return a new hint list with confidence promoted where corroborated.
 
@@ -164,6 +280,11 @@ def fuse_cross_source_evidence(
     relevant source text for any of the rule's regexes; if any matches,
     promote that hint's ``confidence`` by one ladder step and append a
     ``corroboratingEvidence`` entry recording (source, regex, label).
+
+    Additionally, a single-snapshot ``NATIVE_POLL_AMBIGUOUS`` hint (where
+    ``schedstat`` is lifetime-cumulative) is upgraded to ``NATIVE_POLL_BUT_BUSY``
+    (``strong``) when corroborated by window-level Looper/Choreographer slow
+    logs or high target-process CPU% in a valid AnrManager window.
     """
 
     if not hints:
@@ -173,17 +294,62 @@ def fuse_cross_source_evidence(
     for rule in _CORROBORATION_RULES:
         rules_by_id.setdefault(rule["hintId"], []).append(rule)
 
+    target_cpu_pct = _valid_anrmanager_target_cpu_pct(anrmanager_summary, target_package)
+    target_pid_str = str(target_pid) if target_pid is not None else None
+
     promoted: list[dict[str, Any]] = []
     for hint in hints:
         new_hint = dict(hint)
         triggered: list[dict[str, str]] = []
+        is_scoped = new_hint.get("id") in _PROCESS_SCOPED_HINTS
+        if new_hint.get("id") == "NATIVE_POLL_AMBIGUOUS":
+            hit = _scan_for_match(
+                logcat_text,
+                _NATIVE_POLL_BUSY_LOGCAT_REGEXES,
+                target_pid=target_pid_str,
+                target_package=target_package,
+                scoped=True,
+            )
+            if hit:
+                triggered.append({
+                    "source": "logcat",
+                    "regex": hit,
+                    "label": "logcat: Slow Looper message / Choreographer skipped",
+                })
+            if target_cpu_pct is not None and target_cpu_pct >= 50.0:
+                triggered.append({
+                    "source": "anrManager",
+                    "regex": f"target_cpu>={target_cpu_pct:.1f}%",
+                    "label": f"AnrManager: target process {target_package} CPU={target_cpu_pct:.1f}% in valid window",
+                })
+            if triggered:
+                new_hint["promotedFromHintId"] = "NATIVE_POLL_AMBIGUOUS"
+                new_hint["id"] = "NATIVE_POLL_BUT_BUSY"
+                new_hint["severity"] = "warning"
+                new_hint["confidencePromotedFrom"] = new_hint.get("confidence", "weak")
+                new_hint["confidence"] = "strong"
+                new_hint["schedstatScope"] = "corroborated_window"
+                new_hint["corroboratingEvidence"] = (
+                    list(new_hint.get("corroboratingEvidence", [])) + triggered
+                )
+                new_hint["message"] = (
+                    f"{new_hint.get('message', '')}（已由窗口级旁证确认主线程在 ANR 窗口内存在显著负载，升级为 NATIVE_POLL_BUT_BUSY。）"
+                )
+            promoted.append(new_hint)
+            continue
         for rule in rules_by_id.get(hint["id"], []):
             for source_name, source_text, key in (
                 ("logcat", logcat_text, "logcatRegexes"),
                 ("eventLog", event_log_text, "eventLogRegexes"),
                 ("kernelLog", kernel_log_text, "kernelRegexes"),
             ):
-                hit = _scan_for_match(source_text, rule.get(key, []) or [])
+                hit = _scan_for_match(
+                    source_text,
+                    rule.get(key, []) or [],
+                    target_pid=target_pid_str if source_name == "logcat" else None,
+                    target_package=target_package if source_name == "logcat" else None,
+                    scoped=is_scoped and source_name == "logcat",
+                )
                 if hit:
                     triggered.append({
                         "source": source_name,

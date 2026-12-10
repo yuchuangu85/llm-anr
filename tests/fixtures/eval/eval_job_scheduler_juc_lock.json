@@ -1,0 +1,34 @@
+{
+  "id": "eval-job-scheduler-juc-lock",
+  "description": "JobService onStartJob timeout where main thread is parked on a java.util.concurrent ReentrantLock.",
+  "package": {
+    "package_id": "EVAL-JOB-JUC",
+    "sources": {
+      "event_log": {
+        "path": "events.log",
+        "content": "08-19 16:40:00.000  1674  2963 I am_anr  : [0,7200,com.demo.worker,1,Timed out while trying to call onStartJob]"
+      },
+      "trace": {
+        "path": "trace.txt",
+        "content": "08-19 16:40:00.120 ----- pid 7200 -----\nCmd line: com.demo.worker\n\"main\" prio=5 tid=1 Waiting\n  | sysTid=7200 nice=0\n  | state=S schedstat=( 15000000 10000000 25 ) utm=1 stm=0 core=1 HZ=100\n  at sun.misc.Unsafe.park(Native method)\n  - parking to wait for <0x07a1b2c3> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)\n  at java.util.concurrent.locks.LockSupport.park(LockSupport.java:190)\n  at java.util.concurrent.locks.AbstractQueuedSynchronizer.parkAndCheckInterrupt(AbstractQueuedSynchronizer.java:868)\n  at java.util.concurrent.locks.ReentrantLock.lock(ReentrantLock.java:285)\n  at com.demo.worker.BackupJobService.onStartJob(BackupJobService.java:54)"
+      },
+      "logcat": {
+        "path": "logcat.txt",
+        "content": "08-19 16:40:00.200  1674  2963 I AnrManager: CPU usage from 5500ms to 0ms ago:\n08-19 16:40:00.200  1674  2963 I AnrManager:   4% 7200/com.demo.worker: 3% user + 1% kernel\n08-19 16:40:00.200  1674  2963 I AnrManager: 22% TOTAL: 14% user + 8% kernel\n08-19 16:40:00.210  1674  2963 I AnrManager: dumpAnrDebugInfo end: AnrDumpRecord{ Timed out while trying to call onStartJob ProcessRecord{7200:com.demo.worker/u0a140} }"
+      }
+    }
+  },
+  "expected": {
+    "packageNameFilter": "com.demo.worker",
+    "expectedAnrType": "job_scheduler_timeout",
+    "requiredHintIds": [
+      "MAIN_JUC_LOCK_WAIT",
+      "ANR_REASON_CLASSIFIED"
+    ],
+    "forbiddenHintIds": [
+      "NATIVE_POLL_IDLE_LIKELY",
+      "DEADLOCK_CYCLE"
+    ],
+    "primaryRootCauseHintId": "MAIN_JUC_LOCK_WAIT"
+  }
+}

@@ -78,7 +78,7 @@ Logcat 主要关注 `InputDispatcher`、`WindowManager`、`AnrManager`。按证�
     "anr", "am_anr", "anrmanager", "inputdispatcher",
     "input dispatching timed out", "focused window", "activitymanager",
     "windowmanager", "broadcastqueue", "contentprovider", "system_server",
-    "slow operation", "slow binder transaction", "timeout", "not responding"
+    "slow operation", "slow binder transaction", "syncbarrier", "postsyncbarrier", "timeout", "not responding"
   ],
   "systemContextTags": [
     "ActivityManager", "AndroidRuntime", "AnrManager", "BinderProxy",
@@ -105,9 +105,9 @@ Logcat 主要关注 `InputDispatcher`、`WindowManager`、`AnrManager`。按证�
 
 - `input_dispatching_timeout` / `no_focus_window` 使用独立的 `INPUT_LOGCAT_PATTERNS`，不是通用集合的简单超集。包含 `input dispatching timeout`、`no focused window`、`no focus window`、`waiting because the touched window has not finished processing` 等输入专项信号；没有继承通用集合中的全部普通性能模式。
 - `broadcast_timeout`：通用集合加 `broadcastqueue`、`broadcast of intent`、`onreceive`、`goasync`、`finishreceiver`。
-- `service_timeout`：通用集合加 `timeout executing service`、`executing service`、`foreground service`、`fgs`、`service timeout`。
-- `content_provider_timeout`：通用集合加 `contentprovider`、`content provider`、`provider not responding`、`publishing content providers`。
-- `job_scheduler_timeout`：通用集合加 `jobscheduler`、`jobservice`、`onstartjob`、`onstopjob`、`jobservicecontext`。
+- `service_timeout`：通用集合加 `timeout executing service`、`executing service`、`foreground service`、`fgs`、`service timeout`、`shortservice`、`datasync`、`cachedappoptimizer`。
+- `content_provider_timeout`：通用集合加 `contentprovider`、`content provider`、`provider not responding`、`publishing content providers`、`cachedappoptimizer`。
+- `job_scheduler_timeout`：通用集合加 `jobscheduler`、`jobservice`、`onstartjob`、`onstopjob`、`jobservicecontext`、`setnotification`、`user-initiated`。
 - `system_watchdog_swt`：通用集合加 `watchdog`、`swt`、`system_server`、`blocked in handler`、`monitor checker`。
 - `unknown`：使用通用集合；不能因为其中有输入相关词就将事故判成输入超时。
 

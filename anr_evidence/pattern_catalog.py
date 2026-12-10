@@ -278,6 +278,75 @@ MAIN_THREAD_PATTERN_CATALOG: tuple[dict[str, Any], ...] = (
             "确保 evaluateJavascript 提供 callback 异步等结果",
         ],
     },
+    {
+        "id": "MAIN_JUC_LOCK_WAIT",
+        "category": "main_block",
+        "severity": "warning",
+        "confidence": "strong",
+        "anyMatch": (
+            "java.util.concurrent.locks.abstractqueuedsynchronizer",
+            "java.util.concurrent.locks.reentrantlock",
+            "java.util.concurrent.countdownlatch.await",
+            "java.util.concurrent.semaphore.acquire",
+            "java.util.concurrent.futuretask.get",
+            "java.util.concurrent.completablefuture.get",
+            "sun.misc.unsafe.park",
+            "jdk.internal.misc.unsafe.park",
+            "java.util.concurrent.locks.locksupport.park",
+        ),
+        "notMatch": ("nativepollonce", "kotlinx.coroutines.blockingcoroutine"),
+        "message": (
+            "主线程阻塞在 JUC 并发原语（ReentrantLock / CountDownLatch / Semaphore / Future.get / LockSupport.park）："
+            "ART 锁图不会自动输出此类锁的 held by thread，须人工追踪锁/闭锁/Future 持有线程。"
+        ),
+        "wikiRefs": ["wiki/ANR-trace文件分析.md"],
+        "nextActions": [
+            "根据 - parking to wait for <0x...> 对象类型定位对应的 ReentrantLock / CountDownLatch / Future 生产线程",
+            "避免在主线程调用阻塞式 await()/get()/lock()",
+        ],
+    },
+    {
+        "id": "MAIN_COROUTINE_RUN_BLOCKING",
+        "category": "main_block",
+        "severity": "warning",
+        "confidence": "strong",
+        "anyMatch": (
+            "kotlinx.coroutines.blockingcoroutine.joinblocking",
+            "kotlinx.coroutines.builderskt__builderskt.runblocking",
+            "kotlinx.coroutines.builderskt.runblocking",
+        ),
+        "message": (
+            "主线程调用了 Kotlin 协程 runBlocking（BlockingCoroutine.joinBlocking）："
+            "若协程内部切回 Dispatchers.Main 或等待慢 IO/锁，极易形成主线程假死或自死锁。"
+        ),
+        "wikiRefs": ["wiki/ANR-trace文件分析.md"],
+        "nextActions": [
+            "检查协程体是否切回 Dispatchers.Main 或依赖被阻塞的 IO/Default 线程池",
+            "将 runBlocking 改为异步 launch/async 或挂起回调",
+        ],
+    },
+    {
+        "id": "MAIN_NATIVE_FUTEX_WAIT",
+        "category": "main_block",
+        "severity": "warning",
+        "confidence": "strong",
+        "anyMatch": (
+            "__futex_wait_ex",
+            "pthread_mutex_lock",
+            "art::mutex::exclusivelock",
+            "art::conditionvariable::wait",
+        ),
+        "notMatch": ("nativepollonce", "waitforgctocomplete", "syncanddrawframe", "waitforresponse"),
+        "message": (
+            "主线程阻塞在 Native futex / pthread_mutex / ART Mutex 等待："
+            "可能是 JNI/Native 互斥锁竞争或跨线程条件变量未唤醒。"
+        ),
+        "wikiRefs": ["wiki/ANR-trace文件分析.md"],
+        "nextActions": [
+            "检查同进程其他线程的 held mutexes 与 native 栈帧，定位互斥锁持有者",
+            "结合 Linux state (S/D) 区分用户态锁等待与内核不可中断等待",
+        ],
+    },
 )
 
 

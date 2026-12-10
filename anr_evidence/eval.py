@@ -39,6 +39,9 @@ class EvalCaseResult:
     primary_hit: bool | None
     primary_expected: str | None
     notes: list[str] = field(default_factory=list)
+    detected_anr_type: str | None = None
+    expected_anr_type: str | None = None
+    anr_type_hit: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +55,9 @@ class EvalCaseResult:
             "triggeredForbidden": self.triggered_forbidden,
             "primaryExpected": self.primary_expected,
             "primaryHit": self.primary_hit,
+            "detectedAnrType": self.detected_anr_type,
+            "expectedAnrType": self.expected_anr_type,
+            "anrTypeHit": self.anr_type_hit,
             "notes": self.notes,
         }
 
@@ -64,6 +70,7 @@ class EvalAggregate:
     pass_rate: float
     per_hint_id: dict[str, dict[str, float]]   # id -> {tp, fp, fn, precision, recall, f1}
     cases: list[EvalCaseResult]
+    anr_type_accuracy: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +78,7 @@ class EvalAggregate:
             "passed": self.passed,
             "failed": self.failed,
             "passRate": self.pass_rate,
+            "anrTypeAccuracy": self.anr_type_accuracy,
             "perHintId": self.per_hint_id,
             "cases": [c.to_dict() for c in self.cases],
         }
@@ -113,6 +121,7 @@ def run_eval_case(case_path: str | Path) -> EvalCaseResult:
     required = list(expected.get("requiredHintIds", []) or [])
     forbidden = list(expected.get("forbiddenHintIds", []) or [])
     primary = expected.get("primaryRootCauseHintId")
+    expected_anr_type = expected.get("expectedAnrType")
 
     options = AiContextOptions(
         package_name=expected.get("packageNameFilter"),
@@ -121,14 +130,24 @@ def run_eval_case(case_path: str | Path) -> EvalCaseResult:
     detected = collect_all_hint_ids(result, package)
     detected_set = set(detected)
 
+    detected_anr_type: str | None = None
+    if result.groups:
+        grp_strategy = result.groups[0].get("strategy")
+        if isinstance(grp_strategy, dict):
+            detected_anr_type = grp_strategy.get("anrType")
+    if not detected_anr_type and isinstance(result.strategy, dict):
+        detected_anr_type = result.strategy.get("anrType")
+
     missing_required = [hid for hid in required if hid not in detected_set]
     triggered_forbidden = [hid for hid in forbidden if hid in detected_set]
     primary_hit = (primary in detected_set) if primary else None
+    anr_type_hit = (detected_anr_type == expected_anr_type) if expected_anr_type else None
 
     passed = (
         not missing_required
         and not triggered_forbidden
         and (primary_hit is None or primary_hit is True)
+        and (anr_type_hit is None or anr_type_hit is True)
     )
 
     notes: list[str] = []
@@ -138,6 +157,8 @@ def run_eval_case(case_path: str | Path) -> EvalCaseResult:
         notes.append(f"forbidden triggered: {triggered_forbidden}")
     if primary_hit is False:
         notes.append(f"primary hint not detected: {primary}")
+    if anr_type_hit is False:
+        notes.append(f"anrType mismatch: expected={expected_anr_type} detected={detected_anr_type}")
 
     return EvalCaseResult(
         case_id=case_id,
@@ -151,6 +172,9 @@ def run_eval_case(case_path: str | Path) -> EvalCaseResult:
         primary_hit=primary_hit,
         primary_expected=primary,
         notes=notes,
+        detected_anr_type=detected_anr_type,
+        expected_anr_type=expected_anr_type,
+        anr_type_hit=anr_type_hit,
     )
 
 
@@ -216,6 +240,13 @@ def aggregate_eval_results(results: Iterable[EvalCaseResult]) -> EvalAggregate:
             "f1": round(f1, 3),
         }
 
+    anr_type_cases = [r for r in results if r.expected_anr_type is not None]
+    anr_type_accuracy = (
+        round(sum(1 for r in anr_type_cases if r.anr_type_hit) / len(anr_type_cases), 3)
+        if anr_type_cases
+        else None
+    )
+
     return EvalAggregate(
         total=total,
         passed=passed,
@@ -223,6 +254,7 @@ def aggregate_eval_results(results: Iterable[EvalCaseResult]) -> EvalAggregate:
         pass_rate=round(pass_rate, 3),
         per_hint_id=per_hint,
         cases=results,
+        anr_type_accuracy=anr_type_accuracy,
     )
 
 

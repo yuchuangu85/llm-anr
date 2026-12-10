@@ -1,0 +1,34 @@
+{
+  "id": "eval-broadcast-timeout-goasync",
+  "description": "Foreground BroadcastReceiver timeout with Intent action/component and main thread blocked on synchronous disk I/O.",
+  "package": {
+    "package_id": "EVAL-BCAST",
+    "sources": {
+      "event_log": {
+        "path": "events.log",
+        "content": "08-16 09:10:12.000  1674  2963 I am_anr  : [0,4100,com.demo.sync,1,Broadcast of Intent { act=com.demo.sync.ACTION_REFRESH flg=0x10000010 cmp=com.demo.sync/.SyncReceiver }]"
+      },
+      "trace": {
+        "path": "trace.txt",
+        "content": "08-16 09:10:12.150 ----- pid 4100 -----\nCmd line: com.demo.sync\n\"main\" prio=5 tid=1 Runnable\n  | sysTid=4100 nice=0\n  | state=D schedstat=( 50000000 10000000 20 ) utm=5 stm=0 core=1 HZ=100\n  at android.database.sqlite.SQLiteConnection.nativeExecuteForCursorWindow(Native method)\n  at android.database.sqlite.SQLiteConnection.executeForCursorWindow(SQLiteConnection.java:1001)\n  at com.demo.sync.SyncReceiver.onReceive(SyncReceiver.java:42)"
+      },
+      "logcat": {
+        "path": "logcat.txt",
+        "content": "08-16 09:10:12.200  1674  2963 I AnrManager: CPU usage from 5000ms to 0ms ago:\n08-16 09:10:12.200  1674  2963 I AnrManager:   18% 4100/com.demo.sync: 12% user + 6% kernel\n08-16 09:10:12.200  1674  2963 I AnrManager: 32% TOTAL: 20% user + 12% kernel\n08-16 09:10:12.205  1674  2963 I AnrManager: dumpAnrDebugInfo end: AnrDumpRecord{ Broadcast of Intent { act=com.demo.sync.ACTION_REFRESH cmp=com.demo.sync/.SyncReceiver } ProcessRecord{4100:com.demo.sync/u0a120} }"
+      }
+    }
+  },
+  "expected": {
+    "packageNameFilter": "com.demo.sync",
+    "expectedAnrType": "broadcast_timeout",
+    "requiredHintIds": [
+      "MAIN_DB_BLOCKED",
+      "ANR_REASON_CLASSIFIED"
+    ],
+    "forbiddenHintIds": [
+      "DEADLOCK_CYCLE",
+      "NATIVE_POLL_BUT_BUSY"
+    ],
+    "primaryRootCauseHintId": "MAIN_DB_BLOCKED"
+  }
+}

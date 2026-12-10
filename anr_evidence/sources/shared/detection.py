@@ -134,6 +134,14 @@ def detect_source_kind(relative_path: Path, content: str) -> str | None:
         or ("applications memory usage" in content_head and "total pss by oom adjustment" in content_sample.lower())
     ):
         return "meminfo"
+    if filename == "dumpsys_input.txt" or "dumpsys_input" in lower_path or ("input manager state:" in content_head and "input dispatcher state:" in content_sample.lower()):
+        return "dumpsys_input"
+    if filename == "dumpsys_window.txt" or "dumpsys_window" in lower_path or ("window manager displays" in content_head and "mcurrentfocus=" in content_sample.lower()):
+        return "dumpsys_window"
+    if filename == "dumpsys_activity.txt" or "dumpsys_activity" in lower_path or "dump of service activity:" in content_head:
+        return "dumpsys_activity"
+    if filename in ("binder_logs.txt", "binder_transactions.txt") or "binder_logs" in lower_path or "outgoing transaction " in content_head:
+        return "binder_logs"
     best_kind = None
     best_score = 0
     for source_kind in SOURCE_KINDS:

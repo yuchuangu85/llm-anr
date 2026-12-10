@@ -17,6 +17,7 @@ from datetime import datetime
 from enum import Enum
 import json
 import os
+from pathlib import Path
 import re
 import time
 import urllib.error
@@ -28,6 +29,7 @@ from .ai_context import (
     AiContextResult,
     ANR_CANDIDATE_FIELDS,
     ANR_REPORT_REQUIREMENTS,
+    _merge_analyses,
     build_ai_context,
 )
 from .anr_strategy import AnrTypeStrategy, strategy_for_package
@@ -41,7 +43,14 @@ from .evidence_slice import (
     filter_slices_by_source,
     group_slices_by_source,
 )
-from .report_validation import DELIVERABLE_STATUSES, strict_json_loads, validate_manager_report
+from .log_filter import LogFilterSpec, filter_timestamp_windows, parse_log_timestamp
+from .report_validation import (
+    CONSERVATIVE_FLAGS,
+    DELIVERABLE_STATUSES,
+    FINAL_REPORT_SECTIONS,
+    strict_json_loads,
+    validate_manager_report,
+)
 from .weighting import ImportanceLevel
 
 
@@ -566,7 +575,10 @@ def _parse_re_probe_request(data: dict[str, Any]) -> ReProbeRequest | None:
         if type(value) is not int or value < 0:
             raise ValueError(f"reProbeRequest.{name} must be a nonnegative integer")
     sources = req.get("sourceKinds", ["logcat", "kernel_log"])
-    allowed_sources = {"trace", "event_log", "logcat", "kernel_log", "anr_manager", "meminfo"}
+    allowed_sources = {
+        "trace", "event_log", "logcat", "kernel_log", "anr_manager", "meminfo",
+        "dumpsys_input", "dumpsys_window", "dumpsys_activity", "binder_logs",
+    }
     if not isinstance(sources, list) or not sources or any(not isinstance(item, str) or item not in allowed_sources for item in sources):
         raise ValueError("reProbeRequest.sourceKinds must be a nonempty list of known sources")
     tags = req.get("additionalTags", [])
@@ -599,26 +611,108 @@ def _execute_re_probe(
     groups: list[dict[str, Any]],
     request: ReProbeRequest,
     strategy: AnrTypeStrategy,
+    *,
+    package: dict[str, Any] | None = None,
+    max_raw_lines_per_source: int = 60,
 ) -> list[EvidenceSlice]:
-    """Re-filter evidence with a narrower window + additional tags.
+    """Re-probe evidence with a custom window and/or additional tags.
 
-    Builds new ESS slices where delta_t is within the re-probe window.
+    When *package* is supplied, reaches back into raw unfiltered
+    ``package["sources"]`` so the manager can actually widen windows, pull
+    previously filtered-out tags, inspect peer traces, or query optional
+    ``dumpsys_*`` / ``binder_logs`` sources. Falls back to pre-extracted
+    ``groups`` slices when *package* is omitted (e.g. unit tests or
+    ``anr_manager``).
     """
     if request.group_id is not None:
         groups = [group for group in groups if group.get("id") == request.group_id]
+
+    selected: list[EvidenceSlice] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    raw_sources = (package or {}).get("sources", {}) if isinstance(package, dict) else {}
+
+    if raw_sources:
+        tags_lower = [tag.lower() for tag in request.additional_tags if tag.strip()]
+        for group in groups:
+            gid = str(group.get("id") or "unknown")
+            anchor = group.get("anchor") or {}
+            anchor_ts = anchor.get("timestamp")
+            anchor_dt = parse_log_timestamp(anchor_ts) if isinstance(anchor_ts, str) else None
+            for source_kind in request.source_kinds:
+                raw_content = (raw_sources.get(source_kind) or {}).get("content", "")
+                if not raw_content:
+                    continue
+                if source_kind in ("logcat", "event_log", "kernel_log") and anchor_dt is not None:
+                    spec = LogFilterSpec(
+                        source_kind=source_kind,
+                        before_seconds=request.before_seconds,
+                        after_seconds=request.after_seconds,
+                        include_patterns=frozenset(tags_lower),
+                        require_pattern=bool(tags_lower),
+                    )
+                    filtered_res = filter_timestamp_windows(raw_content, [(anchor_dt, spec, f"reprobe-{source_kind}")])[0]
+                    for idx, line in enumerate(filtered_res.lines[:max_raw_lines_per_source]):
+                        key = (gid, source_kind, line)
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        ts = parse_log_timestamp(line, year=anchor_dt.year)
+                        delta = round((ts - anchor_dt).total_seconds(), 3) if ts is not None else None
+                        matched_tag = next((tag for tag in request.additional_tags if tag.lower() in line.lower()), None)
+                        lower = line.lower()
+                        importance = "critical" if ("am_anr" in lower or "anrmanager" in lower or "watchdog" in lower) else "warning"
+                        selected.append(EvidenceSlice(
+                            source=source_kind,
+                            timestamp_iso=ts.isoformat() if ts is not None else None,
+                            delta_t_seconds=delta,
+                            tag=matched_tag,
+                            importance=importance,
+                            content=line,
+                            group_id=gid,
+                            line_index=100000 + idx,
+                        ))
+                elif source_kind in ("trace", "meminfo", "dumpsys_input", "dumpsys_window", "dumpsys_activity", "binder_logs"):
+                    matched_lines: list[str] = []
+                    for line in raw_content.splitlines():
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        if not tags_lower or any(tag in stripped.lower() for tag in tags_lower):
+                            matched_lines.append(stripped)
+                            if len(matched_lines) >= max_raw_lines_per_source:
+                                break
+                    for idx, line in enumerate(matched_lines):
+                        key = (gid, source_kind, line)
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        matched_tag = next((tag for tag in request.additional_tags if tag.lower() in line.lower()), None)
+                        selected.append(EvidenceSlice(
+                            source=source_kind,
+                            timestamp_iso=None,
+                            delta_t_seconds=None,
+                            tag=matched_tag,
+                            importance="warning",
+                            content=line,
+                            group_id=gid,
+                            line_index=100000 + idx,
+                        ))
+
+    # Also evaluate group slices (covers anr_manager and package=None callers)
     slices = build_evidence_slices(groups)
     annotated = annotate_slices_with_tags(
         slices,
         event_tags=frozenset(strategy.event_tags),
         logcat_patterns=frozenset(strategy.logcat_patterns),
     )
-    # Filter by source kinds
     filtered = filter_slices_by_source(annotated, source_kinds=request.source_kinds)
-    selected = []
     for item in filtered:
-        # Unknown clocks cannot safely be excluded by an anchor-relative window.
         if item.delta_t_seconds is not None and not -request.before_seconds <= item.delta_t_seconds <= request.after_seconds:
             continue
+        key = (item.group_id, item.source, item.content)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         matching_tag = next((tag for tag in request.additional_tags if tag.lower() in item.content.lower()), None)
         if matching_tag:
             item = replace(item, tag=matching_tag, importance="critical" if item.importance == "critical" else "warning")
@@ -918,7 +1012,7 @@ def run_ai_agent_analysis(
                 break
             additional = []
             for request in re_probes:
-                additional.extend(_execute_re_probe(groups, request, strategy))
+                additional.extend(_execute_re_probe(groups, request, strategy, package=package))
                 active_probe_tags.extend(request.additional_tags)
                 if agent_cfg.verbose:
                     print(f"[re-probe] iter={iteration} group={request.group_id} window={request.before_seconds}s/{request.after_seconds}s tags={request.additional_tags}")
@@ -943,6 +1037,73 @@ def run_ai_agent_analysis(
     return result
 
 
+_GESTURE_SKILL_SIGNALS = (
+    "recents_animation_input_consumer",
+    "otheractivityinputconsumer",
+    "absswipeuphandler",
+    "startrecentsanimation",
+    "ontasksappeared",
+    "finishrecentsanimation",
+    "mrecentsanimationstartpending",
+)
+
+
+def _strip_frontmatter(text: str) -> str:
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) == 3:
+            return parts[2].strip()
+    return text.strip()
+
+
+def load_relevant_skill_guidance(
+    groups: list[dict[str, Any]],
+    strategy: AnrTypeStrategy,
+    *,
+    skills_root: Path | None = None,
+    max_chars_per_skill: int = 1600,
+) -> list[dict[str, str]]:
+    """Load compact specialized skill SOPs relevant to the current ANR groups."""
+    root = skills_root or (Path(__file__).resolve().parent.parent / "skills")
+    if not root.is_dir():
+        return []
+    group_types = {strategy.anr_type}
+    evidence_blob_parts: list[str] = []
+    for group in groups:
+        gtype = (group.get("strategy") or {}).get("anrType")
+        if isinstance(gtype, str):
+            group_types.add(gtype)
+        anchor_line = (group.get("anchor") or {}).get("line") or ""
+        evidence_blob_parts.append(anchor_line)
+        for key in ("eventLog", "logcat"):
+            evidence_blob_parts.extend((group.get(key) or {}).get("lines", [])[:40])
+    blob_lower = "\n".join(evidence_blob_parts).lower()
+
+    selected_paths: list[tuple[str, Path]] = []
+    if "no_focus_window" in group_types or "does not have a focused window" in blob_lower:
+        selected_paths.append(("no-focused-window-anr-analysis", root / "no-focused-window-anr-analysis" / "SKILL.md"))
+    if "input_dispatching_timeout" in group_types:
+        selected_paths.append(("input-dispatch-timeout-anr-analysis", root / "input-dispatch-timeout-anr-analysis" / "SKILL.md"))
+    if (
+        ("input_dispatching_timeout" in group_types or "no_focus_window" in group_types or "not_visible" in blob_lower)
+        and any(sig in blob_lower for sig in _GESTURE_SKILL_SIGNALS)
+    ):
+        selected_paths.append(("gesture-anr-analysis", root / "gesture-anr-analysis" / "SKILL.md"))
+
+    loaded: list[dict[str, str]] = []
+    for name, path in selected_paths:
+        if not path.is_file():
+            continue
+        try:
+            body = _strip_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if len(body) > max_chars_per_skill:
+            body = body[:max_chars_per_skill].rstrip() + "\n...(truncated)"
+        loaded.append({"name": name, "path": str(path), "excerpt": body})
+    return loaded
+
+
 def _build_manager_prompt(
     sub_results: dict[str, AgentTurn],
     groups: list[dict[str, Any]],
@@ -961,6 +1122,31 @@ def _build_manager_prompt(
     lines.append(f"- 类型: `{strategy.anr_type}` ({strategy.label})")
     lines.append(f"- 分析重点: {'; '.join(strategy.analysis_focus)}")
     lines.append("")
+
+    # Inject relevant domain skills (no-focused-window, input-dispatch-timeout, gesture)
+    skill_guides = load_relevant_skill_guidance(groups, strategy)
+    if skill_guides:
+        lines.append("## 领域专项分析技能指引")
+        for guide in skill_guides:
+            lines.append(f"### Skill: `{guide['name']}`")
+            lines.append(guide["excerpt"])
+            lines.append("")
+
+    # Surface compact P1 dumpsys / cascade summaries when available
+    extra_context = [
+        {
+            "groupId": g.get("id"),
+            **({"dumpsysSummary": g["dumpsysSummary"]} if g.get("dumpsysSummary") else {}),
+            **({"relatedGroups": g["relatedGroups"]} if g.get("relatedGroups") else {}),
+            **({"debugStore": g["trace"]["debugStore"]} if (g.get("trace") or {}).get("debugStore") else {}),
+        }
+        for g in groups
+        if g.get("dumpsysSummary") or g.get("relatedGroups") or (g.get("trace") or {}).get("debugStore")
+    ]
+    if extra_context:
+        lines.append("## 补充结构化诊断上下文（Dumpsys / Binder / Debug Store / 级联组）")
+        lines.append(json.dumps(extra_context, ensure_ascii=False))
+        lines.append("")
 
     # Sub-agent reports
     lines.append("## 子分析报告")
@@ -1053,6 +1239,232 @@ def _parse_manager_json(text: str) -> dict[str, Any] | None:
         return None
 
 
+# ── Bridge: write multi-agent output into 4-slot anr_ai_context workspace ──
+
+
+def _format_bullets(items: list[Any], fallback: str) -> str:
+    rendered = []
+    for item in items:
+        if isinstance(item, dict):
+            text = item.get("summary") or item.get("statement") or item.get("title") or item.get("actionDraft") or json.dumps(item, ensure_ascii=False)
+            rendered.append(f"- {text}")
+        elif isinstance(item, str) and item.strip():
+            rendered.append(f"- {item.strip()}")
+    return "\n".join(rendered) if rendered else f"- {fallback}"
+
+
+def _sanitize_slot_prose(text: str, *, max_chars: int = 2400) -> str:
+    """Keep sub-agent prose safe inside 4-slot Markdown (no unclosed fences or colliding headings)."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "…"
+    cleaned = cleaned.replace("```", "'''").replace("~~~", "'''")
+    # Neutralize headings that could collide with slot boundaries or FINAL_REPORT_SECTIONS
+    cleaned = re.sub(r"(?m)^(#{1,3})\s+", "#### ", cleaned)
+    # Neutralize angle-bracket placeholders like <foo> that trip placeholder detection
+    cleaned = re.sub(r"<([^<>\n]{1,160})>", r"[\1]", cleaned)
+    return cleaned
+
+
+def write_agent_result_to_workspace(
+    agent_result: AiAgentResult,
+    workspace_root: str | Path,
+) -> dict[str, Any]:
+    """Write an ``AiAgentResult`` back into the 4-slot ``anr_analysis.md`` workspace
+    and refresh independent reconstruction.
+
+    Preserves conservative flags (``finalJudgment=false``, ``notRootCauseYet=true``,
+    ``requiresHumanConfirmation=true``, ``executed=false``) and never bypasses
+    explicit ``--finalize`` acceptance.
+    """
+    from .reconstruction import refresh_reconstruction
+
+    root = Path(workspace_root)
+    index_path = root / "index.json"
+    if not index_path.is_file():
+        raise FileNotFoundError(f"Workspace index.json not found under `{root}`")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    report = agent_result.integrated_report or {}
+    scoped_reports = {
+        item.get("groupId"): item
+        for item in (report.get("groups") or [])
+        if isinstance(item, dict) and isinstance(item.get("groupId"), str)
+    }
+    last_turns = agent_result.iterations[-1] if agent_result.iterations else {}
+    stack_resp = _sanitize_slot_prose((last_turns.get("stack_lock").response or "") if last_turns.get("stack_lock") else "")
+    io_resp = _sanitize_slot_prose((last_turns.get("io_binder").response or "") if last_turns.get("io_binder") else "")
+    cpu_resp = _sanitize_slot_prose((last_turns.get("cpu_memory").response or "") if last_turns.get("cpu_memory") else "")
+
+    updated_groups: list[dict[str, Any]] = []
+    for group in index.get("groups", []):
+        gid = group["id"]
+        group_dir = root / gid
+        analysis_path = group_dir / "anr_analysis.md"
+        recon_path = group_dir / "anr_reconstruction.json"
+        if not analysis_path.is_file():
+            continue
+        recon = json.loads(recon_path.read_text(encoding="utf-8")) if recon_path.is_file() else {}
+        group_anr_type = recon.get("anrType") or (group.get("strategy") or {}).get("anrType") or "unknown"
+        grev = scoped_reports.get(gid, report)
+
+        chains = grev.get("candidateChains") or []
+        conclusions = grev.get("candidateConclusions") or []
+        remediations = grev.get("remediationDrafts") or []
+        gaps = list(grev.get("globalLimitations") or grev.get("evidenceGaps") or ["多智能体候选结论尚需人工复核原始日志与堆栈。"])
+        valid_event_ids = {
+            ev.get("eventId") for ev in (recon.get("events") or [])
+            if isinstance(ev, dict) and isinstance(ev.get("eventId"), str)
+        }
+        valid_raw_lines = {
+            ev.get("rawLine") for ev in (recon.get("events") or [])
+            if isinstance(ev, dict) and isinstance(ev.get("rawLine"), str)
+        }
+
+        def _filter_refs(refs: Any) -> list[str]:
+            if not isinstance(refs, list):
+                return []
+            return [r for r in refs if isinstance(r, str) and (r in valid_event_ids or r in valid_raw_lines)]
+        def _clean_model_items(items: Any, default_item: dict[str, Any] | None) -> list[dict[str, Any]]:
+            cleaned: list[dict[str, Any]] = []
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    entry = deepcopy(item)
+                    for ref_key in ("supportingEventIds", "evidenceRefs", "evidence", "supportingEvidenceRefs"):
+                        if ref_key in entry:
+                            entry[ref_key] = _filter_refs(entry[ref_key])
+                    entry.update(CONSERVATIVE_FLAGS)
+                    entry["certainty"] = "inferred"
+                    entry["validation"] = "unverified"
+                    entry["executed"] = False
+                    cleaned.append(entry)
+            if not cleaned and default_item is not None:
+                cleaned.append(default_item)
+            return cleaned
+
+        anr_model = _clean_model_items(
+            grev.get("anrModel"),
+            {
+                "summary": "多智能体候选发生模型尚未经过逐事件实测核验，需人工对照日志补证。",
+                "supportingEventIds": [],
+                "uncertainties": ["自动综合阶段未验证连续阻塞与有效超时。"],
+                "certainty": "inferred",
+                "validation": "unverified",
+                "executed": False,
+                **CONSERVATIVE_FLAGS,
+            },
+        )
+        sim_steps = _clean_model_items(
+            grev.get("simulationSteps"),
+            {
+                "summary": "候选未执行核验计划：补齐前置条件并采集完整 EventLog/Logcat/Trace。",
+                "supportingEventIds": [],
+                "uncertainties": ["未执行真机复现，不保证复现成功。"],
+                "certainty": "inferred",
+                "validation": "unverified",
+                "executed": False,
+                **CONSERVATIVE_FLAGS,
+            },
+        )
+        input_assessments = (
+            _clean_model_items(grev.get("inputEventAssessments"), None)
+            if group_anr_type in {"input_dispatching_timeout", "no_focus_window"}
+            else []
+        )
+        top_desc = (
+            (conclusions[0].get("statement") if conclusions and isinstance(conclusions[0], dict) else None)
+            or (chains[0].get("summary") or chains[0].get("title") if chains and isinstance(chains[0], dict) else None)
+            or "多智能体综合候选分析（需人工确认）"
+        )
+
+        cleaned_chains = []
+        for idx, ch in enumerate(chains, 1):
+            if not isinstance(ch, dict):
+                continue
+            cleaned_chains.append({
+                "rank": ch.get("rank", idx),
+                "confidence": ch.get("confidence") or ch.get("confidenceLevel") or "weak",
+                "summary": ch.get("summary") or ch.get("title") or ch.get("rationale") or "候选根因链",
+                "evidence": _filter_refs(ch.get("evidenceRefs") or ch.get("evidence") or []),
+                **CONSERVATIVE_FLAGS,
+            })
+        remediation_strings = [
+            (r.get("actionDraft") or r.get("title") or str(r)) if isinstance(r, dict) else str(r)
+            for r in remediations
+        ] or ["请人工复核原始 Trace/EventLog/Logcat 后制定针对性修复方案。"]
+
+        final_json = {
+            "groupId": gid,
+            "anrType": group_anr_type,
+            "primaryRootCauseHintId": None,
+            "primaryRootCauseDescription": str(top_desc)[:160],
+            "supportingHintIds": [],
+            "blockingThread": {"tid": None, "name": None, "frame": None},
+            "ownerThread": {"tid": None, "name": None, "frame": None},
+            "sourceAnalyses": {
+                "trace": {"summary": "多智能体 Stack/Lock 子分析摘要（候选未确认）。", "keyEvidence": [], "gaps": ["需人工对照完整 Trace 核验。"]},
+                "eventLog": {"summary": "多智能体 EventLog 时序分析摘要（候选未确认）。", "keyEvidence": [], "gaps": ["需人工对照 EventLog 原文核验。"]},
+                "logcat": {"summary": "多智能体 I/O/Binder 与 CPU/Memory 子分析摘要（候选未确认）。", "keyEvidence": [], "gaps": ["需人工对照 logcat.txt 与 AnrManager 核验。"]},
+            },
+            "candidateChains": cleaned_chains,
+            "inputEventAssessments": input_assessments,
+            "anrModel": anr_model,
+            "simulationSteps": sim_steps,
+            "remediationSuggestions": remediation_strings,
+            "evidenceGaps": [str(g) for g in gaps if str(g).strip()],
+            **CONSERVATIVE_FLAGS,
+        }
+
+        trace_slot = f"### 多智能体 Trace/锁专项摘要\n\n{stack_resp or '_本来源无有效结论_（多智能体未返回堆栈子分析，需人工复核 Trace 原文）。'}"
+        eventlog_slot = f"### 多智能体 EventLog / 系统资源专项摘要\n\n{cpu_resp or '_本来源无有效结论_（多智能体未返回事件日志/资源子分析，需人工复核 EventLog 原文）。'}"
+        logcat_slot = f"### 多智能体 Logcat / Binder / I/O 专项摘要\n\n{io_resp or '_本来源无有效结论_（多智能体未返回 Logcat/Binder 子分析，需人工复核 logcat.txt）。'}"
+
+        section_bodies = {
+            "综合分析结论": f"- **ANR 类型**：`{group_anr_type}`\n- **候选概述**：{top_desc}\n- **保守声明**：以下为多智能体候选输出，未确认根因，需人工复核。",
+            "时间线": "- 请结合 `anr_reconstruction.md` 与原始 EventLog/Logcat 核对关键时间线里程碑（时间先后不等于因果）。",
+            "Trace 证据分析": stack_resp[:800] if stack_resp else "_无保留证据_（详见 Trace 槽位与原始堆栈）。",
+            "EventLog 证据分析": cpu_resp[:800] if cpu_resp else "_无保留证据_（详见 EventLog 槽位与原始事件日志）。",
+            "Logcat 与 AnrManager 证据分析": io_resp[:800] if io_resp else "_无保留证据_（详见 Logcat 槽位与 `logcat.txt`）。",
+            "直接阻塞点": f"- 候选阻塞方向：{top_desc}（仍需人工核对主线程栈与跨进程对端证据）。",
+            "候选根因链": _format_bullets(cleaned_chains, "当前未生成明确候选根因链，请先补证。"),
+            "超时输入事件": (
+                _format_bullets(input_assessments, "未识别具体超时输入事件，区分 reason 事件与真正最早到期条目；`triggeringEvent=null`。")
+                if group_anr_type in {"input_dispatching_timeout", "no_focus_window"}
+                else "不适用（input 专项）。"
+            ),
+            "ANR 发生模型": _format_bullets(anr_model, "见结构化 JSON 中的候选模型与证据缺口。"),
+            "模拟操作步骤": _format_bullets(sim_steps, "候选未执行、不保证复现；见结构化 JSON 中的补证与核验计划。"),
+            "证据质量": _format_bullets(final_json["evidenceGaps"], "自动分析结果仍为候选，需人工复核完整日志。"),
+            "修复建议": _format_bullets(remediation_strings, "人工确认根因后再实施修复。"),
+        }
+        final_parts = [f"## {title}\n{section_bodies[title]}" for title in FINAL_REPORT_SECTIONS]
+        final_parts.append("```json\n" + json.dumps(final_json, ensure_ascii=False, indent=2) + "\n```")
+        final_slot = "\n\n".join(final_parts)
+
+        merged = _merge_analyses(
+            analysis_path.read_text(encoding="utf-8"),
+            {
+                "trace": trace_slot,
+                "eventlog": eventlog_slot,
+                "logcat-anrmanager": logcat_slot,
+                "final-anr": final_slot,
+            },
+        )
+        analysis_path.write_text(merged, encoding="utf-8")
+        refresh_reconstruction(group_dir)
+        updated_groups.append({"id": gid, "analysisPath": str(analysis_path)})
+
+    return {
+        "workspaceRoot": str(root),
+        "updatedGroups": updated_groups,
+        "deliveryReadiness": agent_result.delivery_readiness,
+        "stopReason": agent_result.stop_reason,
+    }
+
+
 # ── Convenience: run agent from CLI ────────────────────────────────────────
 
 
@@ -1071,16 +1483,9 @@ def run_ai_agent_from_cli(
     Loads a package from the given path (fixture/directory/archive), configures
     the LLM provider, and runs the full multi-agent analysis.
     """
-    from .extractor import ArchiveLoadError, load_package_from_archive, load_package_from_directory, load_package_from_fixture
-    from pathlib import Path
+    from .extractor import load_package_from_path
 
-    path = Path(input_path)
-    if path.is_dir():
-        package = load_package_from_directory(path)
-    elif _is_archive_path(path):
-        package = load_package_from_archive(path)
-    else:
-        package = load_package_from_fixture(path)
+    package = load_package_from_path(input_path)
 
     provider_kind = ProviderKind.ANTHROPIC if provider.lower() == "anthropic" else ProviderKind.OPENAI
     default_model = "claude-sonnet-4-20250514" if provider_kind == ProviderKind.ANTHROPIC else "gpt-4o"

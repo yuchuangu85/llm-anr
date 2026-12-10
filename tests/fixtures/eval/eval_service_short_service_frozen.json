@@ -1,0 +1,35 @@
+{
+  "id": "eval-service-short-service-frozen",
+  "description": "Android 14+ AOSP ActivityManager ANR block for shortService timeout with Frozen: true signal.",
+  "package": {
+    "package_id": "EVAL-SVC-FROZEN",
+    "sources": {
+      "event_log": {
+        "path": "events.log",
+        "content": "08-17 14:30:22.000  1674  2963 I am_anr  : [0,5210,com.demo.upload,1,executing service com.demo.upload/.UploadShortService (shortService timeout)]"
+      },
+      "trace": {
+        "path": "trace.txt",
+        "content": "08-17 14:30:22.100 ----- pid 5210 -----\nCmd line: com.demo.upload\n\"main\" prio=5 tid=1 Native\n  | sysTid=5210 nice=0\n  | state=S schedstat=( 5000000 8000000 15 ) utm=0 stm=0 core=2 HZ=100\n  native: #00 pc 00012345  /system/lib64/libc.so (__epoll_pwait+8)\n  at android.os.MessageQueue.nativePollOnce(Native method)"
+      },
+      "logcat": {
+        "path": "logcat.txt",
+        "content": "08-17 14:30:22.300  1674  2963 E ActivityManager: ANR in com.demo.upload\n08-17 14:30:22.300  1674  2963 E ActivityManager: PID: 5210\n08-17 14:30:22.300  1674  2963 E ActivityManager: Reason: executing service com.demo.upload/.UploadShortService (shortService timeout)\n08-17 14:30:22.300  1674  2963 E ActivityManager: Frozen: true\n08-17 14:30:22.300  1674  2963 E ActivityManager: Load: 3.12 / 2.85 / 2.40\n08-17 14:30:22.301  1674  2963 E ActivityManager: CPU usage from 5000ms to 0ms ago:\n08-17 14:30:22.301  1674  2963 E ActivityManager:   1% 5210/com.demo.upload: 1% user + 0% kernel\n08-17 14:30:22.301  1674  2963 E ActivityManager: 25% TOTAL: 15% user + 10% kernel"
+      }
+    }
+  },
+  "expected": {
+    "packageNameFilter": "com.demo.upload",
+    "expectedAnrType": "service_timeout",
+    "requiredHintIds": [
+      "ANR_REASON_CLASSIFIED",
+      "ANR_TARGET_PROCESS_FROZEN",
+      "NATIVE_POLL_IDLE_LIKELY"
+    ],
+    "forbiddenHintIds": [
+      "NATIVE_POLL_BUT_BUSY",
+      "DEADLOCK_CYCLE"
+    ],
+    "primaryRootCauseHintId": "ANR_TARGET_PROCESS_FROZEN"
+  }
+}

@@ -12,10 +12,11 @@ import re
 from typing import Any
 
 from .am_anr import package_name_from_am_anr_line
-from .anr_strategy import AnrTypeStrategy, strategy_for_package
-from .anrmanager_parser import parse_anrmanager_block
+from .anr_strategy import ANR_TYPE_STRATEGIES, AnrTypeStrategy, strategy_for_anr_type, strategy_for_package
+from .anrmanager_parser import classify_anr_reason, parse_anrmanager_block
 from .constants import TIME_ANCHOR_PRECEDENCE
 from .cross_source_fusion import fuse_cross_source_evidence
+from .dumpsys_parser import build_dumpsys_summary
 from .root_cause_hints import (
     infer_root_cause_pattern_hints_from_ids,
     infer_root_cause_pattern_hints_from_texts,
@@ -142,6 +143,7 @@ class AiContextResult:
                     **_group_identity_metadata(group),
                     "fallbackUsed": group.get("fallbackUsed", False),
                     "strategy": group.get("strategy"),
+                    "relatedGroups": group.get("relatedGroups", []),
                     "rootCausePatternHints": group.get("rootCausePatternHints", []),
                     "completeness": group["completeness"],
                 }
@@ -157,7 +159,13 @@ def build_ai_context(package: dict[str, Any], options: AiContextOptions) -> AiCo
     resolved = _resolve_options(options, strategy)
     events = [_event("source_loaded", "loaded", packageId=package.get("package_id"), sourceKinds=sorted(package.get("sources", {}).keys()))]
     events.append(_event("anr_type_selected", "completed", anrType=strategy.anr_type, label=strategy.label))
-    groups, group_events = _build_groups(package, resolved, strategy)
+    groups, group_events = _build_groups(
+        package,
+        resolved,
+        strategy,
+        explicit_anr_type=options.anr_type,
+        raw_options=options,
+    )
     events.extend(group_events)
     locations = index_source_locations(package, groups)
     paths = {kind: data.get("path", kind) for kind, data in package.get("sources", {}).items()}
@@ -208,7 +216,13 @@ def build_ai_context_artifacts(package: dict[str, Any], options: AiContextOption
     ), strategy)
     events = [_event("source_loaded", "loaded", packageId=package.get("package_id"), sourceKinds=sorted(package.get("sources", {}).keys()))]
     events.append(_event("anr_type_selected", "completed", anrType=strategy.anr_type, label=strategy.label))
-    groups, group_events = _build_groups(package, resolved, strategy)
+    groups, group_events = _build_groups(
+        package,
+        resolved,
+        strategy,
+        explicit_anr_type=options.anr_type,
+        raw_options=options,
+    )
     previous_index = _read_json_object(out_dir / "index.json")
     previous_groups = _resolve_artifact_group_ids(groups, group_events, out_dir, previous_index)
     events.extend(group_events)
@@ -245,11 +259,25 @@ def build_ai_context_artifacts(package: dict[str, Any], options: AiContextOption
         # before every ``ANR AI Context Cache`` document.
         existing = _read_existing_analyses(analysis_path) if analysis_path.exists() else {}
         _preserved_analysis_revision(group, previous, existing)
+        group_strategy = ANR_TYPE_STRATEGIES.get((group.get("strategy") or {}).get("anrType"), strategy)
+        group_resolved = _resolve_options(AiContextOptions(
+            out_dir=out_dir,
+            event_before_seconds=options.event_before_seconds,
+            logcat_before_seconds=options.logcat_before_seconds,
+            logcat_after_seconds=options.logcat_after_seconds,
+            meminfo_before_seconds=options.meminfo_before_seconds,
+            meminfo_after_seconds=options.meminfo_after_seconds,
+            group_tolerance_seconds=options.group_tolerance_seconds,
+            package_name=options.package_name,
+            anr_type=options.anr_type,
+            build_ess=options.build_ess,
+            delta_t_normalized=options.delta_t_normalized,
+        ), group_strategy)
         anr_analysis_md = _render_cache_markdown(
             package,
             [group_for_render],
-            resolved,
-            strategy,
+            group_resolved,
+            group_strategy,
             include_analysis_slots=True,
         )
         if existing:
@@ -278,6 +306,8 @@ def build_ai_context_artifacts(package: dict[str, Any], options: AiContextOption
             "anchor": group.get("anchor"),
             **_group_identity_metadata(group),
             "fallbackUsed": group.get("fallbackUsed", False),
+            "strategy": group.get("strategy"),
+            "relatedGroups": group.get("relatedGroups", []),
             "completeness": group["completeness"],
             "rootCausePatternHints": group.get("rootCausePatternHints", []),
             "rootCausePatternHintDetails": group.get("rootCausePatternHintDetails", []),
@@ -551,7 +581,36 @@ def _enrich_optional_evidence(group: dict[str, Any], options: AiContextOptions) 
         group["timeNormalized"] = {kind: [asdict(item) for item in values] for kind, values in compute_delta_t_for_group(group).items()}
 
 
-def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: AnrTypeStrategy) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _resolve_group_strategy(
+    anchor: dict[str, Any],
+    anrmanager_summary: dict[str, Any] | None,
+    fallback_strategy: AnrTypeStrategy,
+    explicit_anr_type: str | None,
+) -> AnrTypeStrategy:
+    """Resolve the ANR type strategy for one anchor group.
+
+    Explicit ``--anr-type`` always wins. Otherwise, classify this group's own
+    anchor line (and AnrManager reason if needed) so mixed or noisy multi-ANR
+    bugreports do not collapse every group to ``unknown``.
+    """
+    if explicit_anr_type:
+        return fallback_strategy
+    classified = classify_anr_reason(anchor.get("line"))
+    if classified == "unknown" and anrmanager_summary:
+        classified = classify_anr_reason(anrmanager_summary.get("anrReason"))
+    if classified != "unknown":
+        return strategy_for_anr_type(classified, fallback=fallback_strategy)
+    return fallback_strategy
+
+
+def _build_groups(
+    package: dict[str, Any],
+    options: AiContextOptions,
+    strategy: AnrTypeStrategy,
+    *,
+    explicit_anr_type: str | None = None,
+    raw_options: AiContextOptions | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sources = package.get("sources", {})
     events: list[dict[str, Any]] = []
     anchors = _event_anchors(sources.get("event_log", {}).get("content", ""), options.package_name)
@@ -604,6 +663,26 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
     kernel_log_lines = list(iter_text_lines(kernel_log_content)) if kernel_log_content else []
     logcat_content = sources.get("logcat", {}).get("content", "")
     effective_package_names = [options.package_name or anchor.get("packageName") for anchor in anchors]
+    anrmanager_results = [
+        filter_logcat_anrmanager_block(
+            sources.get("logcat", {}),
+            SourceFilterContext(anchor_dt=anchor["timestamp"], package_name=effective_package_names[index]),
+            SourceFilterOptions(package_name=effective_package_names[index]),
+        )
+        for index, anchor in enumerate(anchors)
+    ]
+    anrmanager_summaries = [
+        parse_anrmanager_block(result.lines) if result.lines else None
+        for result in anrmanager_results
+    ]
+    group_strategies = [
+        _resolve_group_strategy(anchor, anrmanager_summaries[index], strategy, explicit_anr_type)
+        for index, anchor in enumerate(anchors)
+    ]
+    group_options_list = [
+        _resolve_options(raw_options, group_strategies[index]) if raw_options is not None else options
+        for index in range(len(anchors))
+    ]
     logcat_results = filter_timestamp_windows(
         logcat_content,
         [
@@ -611,9 +690,9 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
                 anchor["timestamp"],
                 LogFilterSpec(
                     source_kind="logcat",
-                    before_seconds=options.logcat_before_seconds,
-                    after_seconds=options.logcat_after_seconds,
-                    include_patterns=strategy.logcat_patterns,
+                    before_seconds=group_options_list[index].logcat_before_seconds,
+                    after_seconds=group_options_list[index].logcat_after_seconds,
+                    include_patterns=group_strategies[index].logcat_patterns,
                     package_name=effective_package_names[index],
                     package_filter_scope="system_or_package",
                 ),
@@ -625,19 +704,11 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
     kernel_results = filter_timestamp_windows(
         kernel_log_content,
         [(anchor["timestamp"], LogFilterSpec(
-            source_kind="kernel_log", before_seconds=options.logcat_before_seconds,
-            after_seconds=options.logcat_after_seconds,
+            source_kind="kernel_log", before_seconds=group_options_list[index].logcat_before_seconds,
+            after_seconds=group_options_list[index].logcat_after_seconds,
             include_patterns=default_patterns_for_source("kernel_log"),
-        ), "kernel-reconstruction-context") for anchor in anchors],
+        ), "kernel-reconstruction-context") for index, anchor in enumerate(anchors)],
     )
-    anrmanager_results = [
-        filter_logcat_anrmanager_block(
-            sources.get("logcat", {}),
-            SourceFilterContext(anchor_dt=anchor["timestamp"], package_name=effective_package_names[index]),
-            SourceFilterOptions(package_name=effective_package_names[index]),
-        )
-        for index, anchor in enumerate(anchors)
-    ]
     anrmanager_pre_context_anchors = [
         _anrmanager_pre_context_anchor(result.metadata)
         for result in anrmanager_results
@@ -651,7 +722,9 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
     for index, anchor in enumerate(anchors):
         anchor_dt = anchor["timestamp"]
         effective_package_name = effective_package_names[index]
-        event_lines, event_warnings = _event_window(sources.get("event_log", {}).get("content", ""), anchor, options, strategy)
+        group_strategy = group_strategies[index]
+        group_options = group_options_list[index]
+        event_lines, event_warnings = _event_window(sources.get("event_log", {}).get("content", ""), anchor, group_options, group_strategy)
         trace = _trace_context(sources.get("trace"), anchor_dt, package_name=effective_package_name, cache=trace_preprocess_cache)
         logcat_result = logcat_results[index]
 
@@ -667,7 +740,7 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
         anrmanager_lines = anrmanager_result.lines
         anrmanager_pre_context_anchor = anrmanager_pre_context_anchors[index]
         anrmanager_pre_context_lines = anrmanager_pre_contexts[index]
-        anrmanager_summary = parse_anrmanager_block(anrmanager_lines) if anrmanager_lines else None
+        anrmanager_summary = anrmanager_summaries[index]
         meminfo_result = filter_meminfo_source(
             sources.get("meminfo", {}),
             SourceFilterContext(anchor_dt=anchor_dt, package_name=effective_package_name),
@@ -695,14 +768,30 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
         # Cross-source confidence fusion: promote trace/AnrManager hints
         # whose findings are corroborated by logcat / event_log / kernel
         # log signals (e.g. MAIN_BINDER_WAIT_REPLY + "Slow binder
-        # transaction" -> critical).
+        # transaction" -> critical), scoped to target PID/package.
+        target_pid = (trace.get("metadata") or {}).get("pid")
+        dumpsys_summary = build_dumpsys_summary(
+            sources,
+            target_package=effective_package_name,
+            target_pid=target_pid,
+        )
         if trace.get("traceHints"):
             trace["traceHints"] = fuse_cross_source_evidence(
                 trace["traceHints"],
                 logcat_text="\n".join(merged_logcat_lines),
                 event_log_text="\n".join(event_lines),
                 kernel_log_text=kernel_log_content,
+                anrmanager_summary=anrmanager_summary,
+                target_package=effective_package_name,
+                target_pid=target_pid,
             )
+        sync_barrier_hint = _detect_sync_barrier_hint(
+            trace,
+            merged_logcat_lines,
+            dumpsys_summary,
+        )
+        if sync_barrier_hint is not None:
+            trace.setdefault("traceHints", []).append(sync_barrier_hint)
 
         root_cause_hints = _root_cause_pattern_hints_for_group(
             trace,
@@ -722,7 +811,7 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
                 "packageName": effective_package_name,
             },
             "fallbackUsed": fallback_used or anchor.get("fallback", False),
-            "strategy": _strategy_summary(strategy),
+            "strategy": _strategy_summary(group_strategy),
             "rootCausePatternHints": root_cause_hints,
             "rootCausePatternHintDetails": root_cause_hint_details(root_cause_hints),
             "trace": trace,
@@ -741,10 +830,12 @@ def _build_groups(package: dict[str, Any], options: AiContextOptions, strategy: 
                 "warnings": meminfo_result.warnings if meminfo_result else [],
                 "metadata": meminfo_result.metadata if meminfo_result else {},
             },
+            "dumpsysSummary": dumpsys_summary,
             "completeness": _completeness(sources, trace.get("lines", []), merged_logcat_lines, event_lines, meminfo_result.lines if meminfo_result else []),
         }
         groups.append(group)
     groups = _prepare_group_identities(package, groups, options)
+    _link_cascade_related_groups(groups)
     events.append(_event("grouped", "completed", groupCount=len(groups), fallbackUsed=fallback_used))
     for group in groups:
         events.extend(_group_step_events(group))
@@ -971,12 +1062,15 @@ def _trace_context(
         source.get("content", ""),
         anchor_timestamp=timestamp_to_raw(anchor_dt) if anchor_dt else None,
         process_name=package_name,
+        max_lines=120,
         cache=cache,
     )
     deadlock_hints = copy.deepcopy(preprocessed.get("deadlockHints", []) or [])
     trace_hints = copy.deepcopy(preprocessed.get("traceHints", []) or [])
     lock_graph = copy.deepcopy(preprocessed.get("lockGraph")) if preprocessed.get("lockGraph") else None
     compacted_lines = list(preprocessed.get("compactedLines", []))
+    debug_store = copy.deepcopy(preprocessed.get("debugStore")) if preprocessed.get("debugStore") else None
+    companion_traces = copy.deepcopy(preprocessed.get("companionProcessTraces", []) or [])
     return {
         "lines": compacted_lines,
         "warnings": [],
@@ -984,7 +1078,78 @@ def _trace_context(
         "lockGraph": lock_graph,
         "deadlockHints": deadlock_hints,
         "traceHints": trace_hints,
+        "debugStore": debug_store,
+        "companionProcessTraces": companion_traces,
     }
+
+
+_SYNC_BARRIER_LOG_RE = re.compile(r"(?:SyncBarrier|postSyncBarrier|barrier\s*=\s*\d+|target=null\s+barrier=)", re.IGNORECASE)
+
+
+def _detect_sync_barrier_hint(
+    trace: dict[str, Any],
+    logcat_lines: list[str],
+    dumpsys_summary: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Detect suspected MessageQueue SyncBarrier leak when main is in nativePollOnce."""
+    hint_ids = {h.get("id") for h in (trace.get("traceHints") or []) if isinstance(h, dict)}
+    if not (hint_ids & {"NATIVE_POLL_AMBIGUOUS", "NATIVE_POLL_IDLE_LIKELY", "NATIVE_POLL_BUT_BUSY"}):
+        return None
+    evidence: list[str] = []
+    for line in logcat_lines:
+        if _SYNC_BARRIER_LOG_RE.search(line):
+            evidence.append(line.strip())
+            if len(evidence) >= 3:
+                break
+    if dumpsys_summary:
+        for sec in ("window", "activity"):
+            barriers = (dumpsys_summary.get(sec) or {}).get("syncBarriers") or []
+            evidence.extend(barriers[:2])
+    if not evidence:
+        return None
+    return {
+        "id": "SYNC_BARRIER_SUSPECTED",
+        "category": "main_block",
+        "severity": "warning",
+        "confidence": "strong",
+        "scope": "thread",
+        "anchorTid": ((trace.get("metadata") or {}).get("mainThread") or {}).get("tid"),
+        "evidence": evidence[:5],
+        "message": (
+            "主线程停在 nativePollOnce，同时日志/dumpsys 出现 SyncBarrier 同步屏障信号："
+            "需重点排查 MessageQueue 同步屏障泄漏（postSyncBarrier 未成对 removeSyncBarrier，导致同步消息被无限阻塞）。"
+        ),
+        "wikiRefs": ["wiki/ANR-trace文件分析.md"],
+        "nextActions": [
+            "核对 postSyncBarrier 与 removeSyncBarrier 的 token 是否配对释放",
+            "检查主线程 Looper/ViewRootImpl 异步渲染路径是否在非主线程误操作 View 触发屏障泄漏",
+        ],
+    }
+
+
+def _link_cascade_related_groups(groups: list[dict[str, Any]], *, max_gap_seconds: float = 15.0) -> None:
+    """Link temporally adjacent ANR groups as candidate cascade pairs (e.g. scapegoat -> real hanger)."""
+    parsed_dts: list[datetime | None] = []
+    for group in groups:
+        ts_str = (group.get("anchor") or {}).get("timestamp")
+        parsed_dts.append(parse_log_timestamp(ts_str) if isinstance(ts_str, str) else None)
+        group["relatedGroups"] = []
+    for i, group in enumerate(groups):
+        dt_i = parsed_dts[i]
+        if dt_i is None:
+            continue
+        for j, other in enumerate(groups):
+            if i == j or parsed_dts[j] is None:
+                continue
+            delta = (parsed_dts[j] - dt_i).total_seconds()
+            if abs(delta) <= max_gap_seconds:
+                group["relatedGroups"].append({
+                    "groupId": other["id"],
+                    "packageName": (other.get("anchor") or {}).get("packageName"),
+                    "anrType": (other.get("strategy") or {}).get("anrType"),
+                    "deltaSeconds": round(delta, 3),
+                    "relation": "cascade_candidate",
+                })
 
 
 def _trace_metadata(
@@ -1278,6 +1443,7 @@ def _render_cache_markdown(
                 f"- Strategy: `{group.get('strategy', {}).get('anrType', strategy.anr_type)}`",
             ])
             _append_root_cause_pattern_hint_section(lines, group.get("rootCausePatternHintDetails", []))
+            _append_related_groups_section(lines, group.get("relatedGroups", []))
             lines.append("")
         else:
             lines.extend(["### 锚点", "- 未找到匹配的 EventLog `am_anr` 锚点。"])
@@ -1287,6 +1453,7 @@ def _render_cache_markdown(
                     "- Folder id uses this inferred ANR time to avoid a timeless `anr-unanchored` directory.",
                 ])
             _append_root_cause_pattern_hint_section(lines, group.get("rootCausePatternHintDetails", []))
+            _append_related_groups_section(lines, group.get("relatedGroups", []))
             lines.append("")
         _append_deadlock_section(lines, group["trace"].get("lockGraph"), group["trace"].get("deadlockHints", []))
         _append_trace_hints_section(lines, group["trace"].get("traceHints", []), group["trace"].get("deadlockHints", []))
@@ -1295,6 +1462,8 @@ def _render_cache_markdown(
             group["trace"].get("deadlockHints", []),
         )
         _append_section(lines, "Trace 堆栈", annotated_trace_lines, group["trace"].get("warnings", []))
+        _append_debug_store_section(lines, group["trace"].get("debugStore"))
+        _append_companion_traces_section(lines, group["trace"].get("companionProcessTraces", []))
         if include_analysis_slots:
             _append_analysis_slot(
                 lines,
@@ -1340,6 +1509,7 @@ def _render_cache_markdown(
         meminfo = group.get("meminfo")
         if meminfo and meminfo.get("lines"):
             _append_section(lines, "Meminfo 目标/高负载跟进", meminfo["lines"], meminfo.get("warnings", []))
+        _append_dumpsys_summary_section(lines, group.get("dumpsysSummary"))
         if include_analysis_slots:
             _append_analysis_slot(
                 lines,
@@ -1642,6 +1812,91 @@ def _append_deadlock_section(
     lines.append("")
 
 
+def _append_related_groups_section(lines: list[str], related_groups: list[dict[str, Any]]) -> None:
+    if not related_groups:
+        return
+    lines.append("- 关联级联 ANR 组（候选，时间差 ≤15s，可能共享上游根因或存在替罪羊归责）：")
+    for item in related_groups[:5]:
+        delta = item.get("deltaSeconds")
+        sign = "+" if isinstance(delta, (int, float)) and delta > 0 else ""
+        lines.append(
+            f"  - `{item.get('groupId')}` (`{item.get('packageName') or 'unknown'}`, "
+            f"type=`{item.get('anrType') or 'unknown'}`, ΔT=`{sign}{delta}s`)"
+        )
+
+
+def _append_debug_store_section(lines: list[str], debug_store: dict[str, Any] | None) -> None:
+    if not debug_store or not debug_store.get("events"):
+        return
+    lines.append("### Android Debug Store（近期线程事件）")
+    lines.append(
+        f"- Version: `{debug_store.get('version')}` · BaseTimestampMs: `{debug_store.get('baseTimestampMs')}` · "
+        f"Events: `{debug_store.get('eventCount')}`"
+    )
+    for event in debug_store["events"][:8]:
+        details = event.get("details") or {}
+        detail_str = ", ".join(f"{k}={v}" for k, v in list(details.items())[:4])
+        lines.append(
+            f"- `T={event.get('timestampMs')}` `{event.get('name') or event.get('category')}`"
+            + (f" ({detail_str})" if detail_str else "")
+        )
+    lines.append("")
+
+
+def _append_companion_traces_section(lines: list[str], companions: list[dict[str, Any]]) -> None:
+    if not companions:
+        return
+    lines.append("### 关联对端进程 Trace（Companion Processes）")
+    lines.append("- 同份 Trace 转储中保留的关键对端进程片段（用于跨进程 Binder / 渲染 / 转场联合排查）：")
+    for comp in companions:
+        lines.append(
+            f"- **{comp.get('processName') or 'unknown'}** (pid=`{comp.get('pid')}`, "
+            f"threads=`{comp.get('threadCount')}`, ts=`{comp.get('timestamp') or 'unknown'}`)"
+        )
+        lines.append("```text")
+        lines.extend(comp.get("compactedLines") or [])
+        lines.append("```")
+    lines.append("")
+
+
+def _append_dumpsys_summary_section(lines: list[str], summary: dict[str, Any] | None) -> None:
+    if not summary:
+        return
+    lines.append("### Dumpsys / Binder 诊断摘要")
+    inp = summary.get("input") or {}
+    if inp:
+        if inp.get("focusedApplications"):
+            lines.append(f"- Input FocusedApplication: `{'; '.join(inp['focusedApplications'][:2])}`")
+        if inp.get("focusedWindows"):
+            lines.append(f"- Input FocusedWindow: `{'; '.join(inp['focusedWindows'][:2])}`")
+        if inp.get("nonEmptyQueues"):
+            for q in inp["nonEmptyQueues"][:4]:
+                lines.append(f"- Input {q['queue']} non-empty: channel=`{q.get('channel') or 'unknown'}` length=`{q['length']}`")
+    win = summary.get("window") or {}
+    if win:
+        if win.get("currentFocus"):
+            lines.append(f"- Window mCurrentFocus: `{'; '.join(win['currentFocus'][:2])}`")
+        if win.get("focusedApps"):
+            lines.append(f"- Window mFocusedApp: `{'; '.join(win['focusedApps'][:2])}`")
+        if win.get("syncGroups"):
+            lines.append(f"- Window BLAST/SyncGroups: `{win['syncGroups'][0]}`")
+    act = summary.get("activity") or {}
+    if act:
+        if act.get("anrExitInfo"):
+            lines.append(f"- ApplicationExitInfo (ANR): `{act['anrExitInfo'][0]}`")
+        if act.get("frozenSignals"):
+            lines.append(f"- Activity/Freezer Frozen signals: `{act['frozenSignals'][0]}`")
+    binder = summary.get("binder") or {}
+    if binder:
+        txs = binder.get("targetTransactions") or binder.get("sampleTransactions") or []
+        for tx in txs[:5]:
+            lines.append(
+                f"- Binder {tx['kind']} tx `{tx['transactionId']}`: "
+                f"`{tx['fromPid']}:{tx['fromTid']} -> {tx['toPid']}:{tx['toTid']}` (code=`{tx.get('code')}`)"
+            )
+    lines.append("")
+
+
 def _append_root_cause_pattern_hint_section(lines: list[str], details: list[dict[str, str]]) -> None:
     if not details:
         lines.append("- Root-cause pattern hints: `none`")
@@ -1853,9 +2108,9 @@ def _render_ai_prompt(cache_md: str, groups: list[dict[str, Any]], strategy: Anr
         "- Trace 块内形如 `▸ HINT[id, confidence]: tid=X → tid=Y (lock 0x...)` 的行是程序化注解（不是原始日志），用于把对应 hint 锚定到具体栈帧；可直接引用，但不要把它当作 AOSP 输出。",
         "- `### Trace 线索` 小节包含非死锁类的程序化 hint，遵循同样的 [id / confidence / severity] 约定。",
         "- 特别注意 NativePollOnce 类 hint：",
-        "  - `[NATIVE_POLL_BUT_BUSY / strong / warning]` = 主线程**有显著 CPU 消耗**，看似空闲实则在执行历史消息；**禁止**将主线程判为空闲。",
-        "  - `[NATIVE_POLL_IDLE_LIKELY / weak / info]` = 主线程 schedstat 极小，**很可能消息队列空闲，trace 是替罪羊**；真实根因通常在系统压力 / 跨进程等待 / 渲染 GPU / 焦点窗口未就绪等其它源。",
-        "  - `[NATIVE_POLL_AMBIGUOUS / weak / info]` = schedstat 处于不明区间；建议结合旁证综合判断。",
+        "  - `[NATIVE_POLL_BUT_BUSY / strong / warning]` = 主线程虽停在 nativePollOnce，但存在**窗口级忙碌证据**（同进程多份 Trace 快照 `schedstat` 增量显著、快照瞬间 Linux `state=R`，或经 AnrManager/Looper 慢消息旁证确认）；不要误判为完全空闲。",
+        "  - `[NATIVE_POLL_IDLE_LIKELY / weak / info]` = 主线程累计 `schedstat` 极小，**很可能消息队列空闲，trace 是替罪羊**；真实根因通常在系统压力 / 跨进程等待 / 渲染 GPU / 焦点窗口未就绪等其它源。",
+        "  - `[NATIVE_POLL_AMBIGUOUS / weak / info]` = 单份快照的 `schedstat` 为线程生命周期累计值，无法单独证明 ANR 窗口内主线程持续忙碌；必须结合多份快照增量、AnrManager 窗口 CPU% 与 Looper 慢消息旁证综合判断。",
         "- 如果有以 `MAIN_*` 开头的 hint，说明主线程栈直接命中了已知模式：",
         "  - `MAIN_BINDER_WAIT_REPLY` = 主线程在 BinderProxy.transact / waitForResponse → 跨进程等回包；务必一并查 server 进程栈。",
         "  - `MAIN_SP_APPLY_WAIT` = SharedPreferences commit/apply / QueuedWork.waitToFinish → SP fsync 卡。",
@@ -1866,7 +2121,7 @@ def _render_ai_prompt(cache_md: str, groups: list[dict[str, Any]], strategy: Anr
         "- 若分组下有 `### AnrManager Summary` 小节，里面的 `Reason` / `Load` / `PSI memory|cpu|io` / `CPU TOTAL` / `CPU >90% processes` / `Top CPU processes` 是 AOSP 端权威字段，比从 trace 自由推断更可靠：",
         "  - AnrManager 负载归因顺序必须是：先看 `Load` 与 PSI 判断系统 CPU/IO/内存压力；再看 `CPU TOTAL`/`iowait`，若 `CPU TOTAL >=90%` 必须标记**整机/任务负载重**；再列出所有 `CPU >90% processes`。若这些进程包含目标包，必须明确标记为**目标应用自身极高负载**并联动目标包 meminfo/ANR metadata/PSI/GC/LMK/OOM 证据；若目标包 CPU `>85%`（例如 114%），即使 TOTAL 未到 90%，也要明确标记为**应用自身负载过高**。若 PSS/RSS/Anon RSS 偏高或 trace 出现 GC 等待，应把它归为应用负载问题，**大概率为内存泄漏或内存膨胀导致的 GC/分配抖动**（仍需 heap/GC 证据最终确认）。若其它进程 `>90%` 或高负载，则同样检查该进程内存/IO 证据，并把它归为外部系统压力或跨进程影响候选。",
         "  - 没有目标包/其它高负载进程的内存证据时，不能直接下“内存泄漏”或“OOM”结论，只能标记为待确认缺口。",
-        "  - `[ANR_REASON_CLASSIFIED]` 的 `anrType` 字段是 AOSP 给出的 ANR 类型，应作为分析分支判定的首选依据。",
+        "  - `[ANR_REASON_CLASSIFIED]` 的标准 `triggerType` 字段是 AOSP 给出的 ANR 类型（无焦点窗口优先于泛化输入分发超时，provider 使用标准名 `content_provider_timeout`），应作为分析分支判定的首选依据。",
         "  - `[SYSTEM_CPU_SATURATED / strong / warning]` 出现时，主线程「卡」更可能是被调度饿死，而非应用代码问题。",
         "  - `[HIGH_CPU_PROCESS_OVER_90 / strong / warning]` 出现时，必须逐个检查 `CPU >90%` 进程；若命中目标包，目标包 meminfo 是必查项。",
         "  - `[ANR_PROCESS_CPU_CRITICAL / strong / critical]` 出现时，目标进程 CPU `>90%`，应优先按应用自身极高负载排查。",
@@ -1880,12 +2135,13 @@ def _render_ai_prompt(cache_md: str, groups: list[dict[str, Any]], strategy: Anr
         "1. `anr-trace-analysis`：只分析 Trace / 死锁检测 / Trace 线索，输出 Trace-only conclusion。",
         "2. `anr-eventlog-analysis`：只分析 EventLog 与 `am_anr` anchor，输出 EventLog-only timeline/state-machine conclusion。",
         "3. `anr-logcat-analysis`：分析 Logcat + AnrManager + Meminfo follow-up，输出 trigger/dump/load conclusion。",
-        "4. `anr-analysis`：按固定步骤交叉验证前三段，输出最终 Markdown 报告与 JSON tail。",
+        "4. `anr-analysis`：按固定步骤交叉验证前三段，将综合分析与 JSON tail 写入最终 Markdown 槽位。",
         "",
         "## 内联分析位置",
         "- 下文 `## 证据与分析` 区域中固定包含四个分析位：`#### AI Analysis — Trace 堆栈`、`#### AI Analysis — EventLog 事件日志`、`#### AI Analysis — Logcat / AnrManager`、`#### AI Analysis — 最终 ANR 综合分析`。" if unified else "- 当前 ANR 目录会生成 `anr_analysis.md`：它把过滤后的日志证据和四个固定分析位放在同一位置。",
         "- 你的 Markdown 分析结果必须写入对应分析位；前三段只做专项分析，Final ANR 段才放跨源汇总、候选根因链、Evidence quality、remediation 和 JSON tail。",
         "- Final ANR 综合结论必须落盘在同一文件的 `#### AI Analysis — 最终 ANR 综合分析` 下；回复用户前先确认该槽位不再是 pending。",
+        "- 填完四槽后按验收指南运行 `python3 -m anr_evidence --finalize <组目录>`，优先返回通过组在 `artifactPaths.reportHtml` 中的 `anr_report.html` 链接，Markdown 保留为分析与证据底稿。",
         "- 如果某一来源没有足够证据，在对应专项分析位写 `_本来源无有效结论_` 并列出缺口；Final ANR 必须引用这些缺口。",
         "",
         "### Trace 分析要求",
@@ -1967,7 +2223,7 @@ def _render_ai_prompt(cache_md: str, groups: list[dict[str, Any]], strategy: Anr
         '    "logcat": {"summary": "...", "keyEvidence": ["..."], "gaps": ["..."]}',
         '  },',
         '  "candidateChains": [',
-        '    {"rank": 1, "confidence": "critical|strong|weak", "summary": "...", "evidence": ["hint:DEADLOCK_CYCLE", "logcat:Slow binder transaction", "..."]}',
+        '    {"rank": 1, "confidence": "critical|strong|weak", "summary": "...", "evidence": ["evt-xxxxxxxxxxxxxxxx"]}',
         '  ],',
         ANR_CANDIDATE_FIELDS,
         '  "remediationSuggestions": ["..."],',
@@ -1978,7 +2234,8 @@ def _render_ai_prompt(cache_md: str, groups: list[dict[str, Any]], strategy: Anr
         "}",
         "```",
         "约束：",
-        "- `anrType` 必须与 `[ANR_REASON_CLASSIFIED]` hint 的 `anrType` 字段对齐；若没有该 hint，可基于 trace/logcat 推断后填入。",
+        "- `anrType` 必须与当前分组的标准 `anrType`（与 `ANR type strategy`、`anr_reconstruction.json` 的 `anrType` 及 `[ANR_REASON_CLASSIFIED].triggerType` 一致，如 `no_focus_window` / `content_provider_timeout`）对齐。",
+        "- `evidence` / `evidenceRefs` / `supportingEventIds` / `sourceAnalyses.*.keyEvidence` 必须引用当前组 `anr_reconstruction.json` 中真实存在的 `evt-*` ID 或当前组唯一完整原始日志行；不得使用自造的 `hint:...` 或 `logcat:...` 摘要前缀（提示 ID 请放进 `primaryRootCauseHintId` / `supportingHintIds`）。",
         "- `primaryRootCauseHintId` 必须引用 `### Deadlock Detection` 或 `### Trace Hints` 或 `### AnrManager 摘要` 中真实出现过的 hint id；若证据不足请置为 `null`。",
         "- `supportingHintIds` 列表中的元素必须出现在本上下文中。",
         "- `candidateChains[*].confidence` 必须按照本上下文标注（critical/strong/weak），如果你下调了某 hint 的可信度请显式说明。",

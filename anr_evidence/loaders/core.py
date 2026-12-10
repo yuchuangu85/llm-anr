@@ -16,6 +16,7 @@ from ..am_anr import package_name_from_am_anr_line
 from ..constants import OPTIONAL_SOURCE_KINDS, SOURCE_KINDS
 from ..discovery import try_smart_monkey_discovery
 from ..log_filter import parse_log_timestamp
+from .dumpstate import is_binary_extension, read_entry_stream_safely, read_file_safely
 from .package import build_package_from_entries
 
 
@@ -47,22 +48,11 @@ def load_package_from_directory(
         )
         if _has_core_anr_sources(smart_package):
             return smart_package
-    # Original fallback: load everything recursively.
+    # Original fallback: load everything recursively with binary/size guards
+    # and streaming monolithic dumpstate splitting.
     entries = []
     for file_path in sorted(candidate for candidate in root.rglob("*") if candidate.is_file()):
-        try:
-            content = file_path.read_text(encoding="utf-8")
-            readable = True
-        except UnicodeDecodeError:
-            content = file_path.read_text(encoding="utf-8", errors="replace")
-            readable = False
-        entries.append(
-            {
-                "path": str(file_path.relative_to(root)),
-                "content": content,
-                "readable": readable,
-            }
-        )
+        entries.extend(read_file_safely(file_path, str(file_path.relative_to(root))))
     return build_package_from_entries(root.name, entries, package_name=package_name, event_anchor_dt=event_anchor_dt)
 
 
@@ -84,19 +74,7 @@ def _load_loose_package_from_directory(
     for file_path in sorted(candidate for candidate in path.rglob("*") if candidate.is_file()):
         if is_archive_path(file_path):
             continue
-        try:
-            content = file_path.read_text(encoding="utf-8")
-            readable = True
-        except UnicodeDecodeError:
-            content = file_path.read_text(encoding="utf-8", errors="replace")
-            readable = False
-        entries.append(
-            {
-                "path": str(file_path.relative_to(path)),
-                "content": content,
-                "readable": readable,
-            }
-        )
+        entries.extend(read_file_safely(file_path, str(file_path.relative_to(path))))
     if not entries:
         return None
     package = build_package_from_entries(path.name, entries, package_name=package_name, event_anchor_dt=event_anchor_dt)
@@ -111,13 +89,19 @@ def load_package_from_archive(path: str | Path, package_name: str | None = None)
         try:
             with zipfile.ZipFile(archive_path) as archive:
                 for member in sorted(archive.infolist(), key=lambda item: item.filename):
-                    if member.is_dir():
+                    if member.is_dir() or is_binary_extension(member.filename):
                         continue
                     try:
-                        content, readable = _read_archive_member(archive.open(member), member.filename)
+                        with archive.open(member) as handle:
+                            entries.extend(
+                                read_entry_stream_safely(
+                                    handle,
+                                    member.filename,
+                                    size_bytes=member.file_size,
+                                )
+                            )
                     except OSError as exc:
                         raise ArchiveLoadError(f"Failed to read zip member `{member.filename}` from `{archive_path.name}`: {exc}") from exc
-                    entries.append({"path": member.filename, "content": content, "readable": readable})
         except zipfile.BadZipFile as exc:
             raise ArchiveLoadError(f"Archive `{archive_path.name}` is not a readable zip file or is corrupted.") from exc
     elif any(suffix in {".tar", ".gz", ".tgz", ".bz2", ".xz"} for suffix in suffixes):
@@ -125,14 +109,22 @@ def load_package_from_archive(path: str | Path, package_name: str | None = None)
             with tarfile.open(archive_path) as archive:
                 members = [member for member in archive.getmembers() if member.isfile()]
                 for member in sorted(members, key=lambda item: item.name):
+                    if is_binary_extension(member.name):
+                        continue
                     extracted = archive.extractfile(member)
                     if extracted is None:
                         continue
                     try:
-                        content, readable = _read_archive_member(extracted, member.name)
+                        with extracted:
+                            entries.extend(
+                                read_entry_stream_safely(
+                                    extracted,
+                                    member.name,
+                                    size_bytes=member.size,
+                                )
+                            )
                     except OSError as exc:
                         raise ArchiveLoadError(f"Failed to read tar member `{member.name}` from `{archive_path.name}`: {exc}") from exc
-                    entries.append({"path": member.name, "content": content, "readable": readable})
         except tarfile.TarError as exc:
             raise ArchiveLoadError(f"Archive `{archive_path.name}` is not a readable tar archive or is corrupted.") from exc
     else:
@@ -184,6 +176,11 @@ def load_package_from_path(input_path: str | Path, package_name: str | None = No
             return load_package_from_fixture(path)
         if is_archive_path(path):
             return load_package_from_archive(path, package_name=package_name)
+        if path.suffix.lower() in {".txt", ".log"}:
+            entries = read_file_safely(path, path.name)
+            package = build_package_from_entries(path.stem, entries, package_name=package_name)
+            if package["sources"]:
+                return package
         raise ArchiveLoadError(f"Unsupported file type: `{path.name}`")
 
     if path.is_dir():

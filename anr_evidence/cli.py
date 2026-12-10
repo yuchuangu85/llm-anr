@@ -6,12 +6,14 @@ import argparse
 import json
 from pathlib import Path
 
+from .ai_agent import AgentConfig, ProviderConfig, ProviderKind, run_ai_agent_analysis, write_agent_result_to_workspace
 from .ai_context import AiContextOptions, build_ai_context_artifacts
 from .delivery import DeliveryError, render_final_delivery
-from .extractor import ArchiveLoadError, load_package_from_archive, load_package_from_directory, load_package_from_fixture
+from .extractor import ArchiveLoadError, load_package_from_archive, load_package_from_directory, load_package_from_fixture, load_package_from_path
 from .pipeline import payload_phase, run_until
 from .replay import run_replay_manifest
 from .reporter import render_analysis_report
+from .html_report import render_analysis_report_html
 from .reconstruction import refresh_reconstruction
 from .acceptance import finalize_workspace_reports, validate_workspace_reports
 from .report_validation import strict_json_loads
@@ -24,7 +26,8 @@ def main() -> int:
     parser.add_argument("--normalize", action="store_true", help="Normalize to the Phase 2 schema. If the input is raw/fixture data, Phase 1 extraction runs first.")
     parser.add_argument("--analyze", action="store_true", help="Run Phase 3 assisted analysis. Raw/fixture inputs will flow through Phase 1 + Phase 2 first.")
     parser.add_argument("--hypothesize", action="store_true", help="Generate deterministic candidate causal-chain drafts. Raw/fixture inputs will flow through Phase 1 + Phase 2 + Phase 3 first.")
-    parser.add_argument("--report", action="store_true", help="Render a Markdown draft report. Raw/fixture inputs will flow through Phase 1 + Phase 2 + Phase 3 + Phase 5/6/7 first.")
+    parser.add_argument("--report", action="store_true", help="Render the HTML analysis report (presentation-only; use --report-format markdown for legacy Markdown). Raw/fixture inputs flow through Phase 1 + Phase 2 + Phase 3 + Phase 5/6/7 first.")
+    parser.add_argument("--report-format", choices=("html", "markdown"), default="html", help="Format for --report; defaults to polished standalone HTML.")
     parser.add_argument("--root-cause", action="store_true", help="Generate a conservative root-cause report v1 from candidate causal chains.")
     parser.add_argument("--remediate", action="store_true", help="Generate gated remediation drafts from conservative root-cause conclusions.")
     parser.add_argument("--deliver", action="store_true", help="Render the final delivery markdown template from Phase 7 remediation drafts.")
@@ -43,13 +46,18 @@ def main() -> int:
     parser.add_argument("--build-ess", action="store_true", help="Write evidence.jsonl with --build-ai-context.")
     parser.add_argument("--delta-t-normalized", action="store_true", help="Write time_normalized.json with --build-ai-context.")
     parser.add_argument("--validate-report", action="store_true", help="Read-only acceptance checks for generated ANR workspaces.")
-    parser.add_argument("--finalize", action="store_true", help="Refresh, validate and publish per-ANR acceptance receipts.")
+    parser.add_argument("--finalize", action="store_true", help="Refresh and validate ANR workspaces; publish receipts and anr_report.html for accepted groups.")
     parser.add_argument("--review-record", type=Path, help="External issue-specific, version-bound review records JSON.")
+    parser.add_argument("--run-ai-agent", action="store_true", help="Build AI workspace, run automated multi-agent analysis, and write candidate conclusions into the 4 Markdown slots.")
+    parser.add_argument("--provider", choices=("anthropic", "openai"), default="anthropic", help="LLM provider for --run-ai-agent.")
+    parser.add_argument("--model", help="Optional LLM model override for --run-ai-agent.")
+    parser.add_argument("--max-iterations", type=int, default=3, help="Maximum multi-agent iterations for --run-ai-agent.")
+    parser.add_argument("--finalize-after", action="store_true", help="With --run-ai-agent, run workspace --finalize after populating slots.")
     args = parser.parse_args()
 
     input_path = Path(args.input)
     if args.validate_report or args.finalize:
-        if sum(bool(value) for value in (args.validate_report, args.finalize, args.reconstruct, args.build_ai_context, args.replay, args.normalize, args.analyze, args.hypothesize, args.report, args.root_cause, args.remediate, args.deliver)) != 1:
+        if sum(bool(value) for value in (args.validate_report, args.finalize, args.run_ai_agent, args.reconstruct, args.build_ai_context, args.replay, args.normalize, args.analyze, args.hypothesize, args.report, args.root_cause, args.remediate, args.deliver)) != 1:
             parser.error("--validate-report and --finalize cannot be combined with other operations")
         if args.ai_report:
             parser.error("--ai-report requires --reconstruct; it is not an acceptance authorization")
@@ -80,16 +88,45 @@ def main() -> int:
         result = run_replay_manifest(input_path, args.replay_out)
     else:
         try:
-            if input_path.is_dir():
-                payload = load_package_from_directory(input_path, package_name=args.package_name)
-            elif _is_archive_path(input_path):
-                payload = load_package_from_archive(input_path, package_name=args.package_name)
-            else:
-                payload = load_package_from_fixture(input_path)
+            payload = load_package_from_path(input_path, package_name=args.package_name)
         except ArchiveLoadError as exc:
             raise SystemExit(str(exc)) from exc
 
-        if args.build_ai_context:
+        if args.run_ai_agent:
+            out_dir = args.out_dir or "anr_ai_context"
+            ai_opts = AiContextOptions(
+                out_dir=out_dir,
+                event_before_seconds=args.event_before_seconds,
+                logcat_before_seconds=args.logcat_before_seconds,
+                logcat_after_seconds=args.logcat_after_seconds,
+                group_tolerance_seconds=args.group_tolerance_seconds,
+                package_name=args.package_name,
+                anr_type=args.anr_type,
+                build_ess=args.build_ess,
+                delta_t_normalized=args.delta_t_normalized,
+            )
+            build_ai_context_artifacts(payload, ai_opts)
+            provider_kind = ProviderKind.ANTHROPIC if args.provider == "anthropic" else ProviderKind.OPENAI
+            default_model = "claude-sonnet-4-20250514" if provider_kind == ProviderKind.ANTHROPIC else "gpt-4o"
+            provider_cfg = ProviderConfig(kind=provider_kind, model=args.model or default_model)
+            agent_result = run_ai_agent_analysis(
+                payload,
+                provider_config=provider_cfg,
+                agent_config=AgentConfig(provider=provider_cfg, max_iterations=args.max_iterations),
+                ai_context_options=ai_opts,
+            )
+            bridge = write_agent_result_to_workspace(agent_result, out_dir)
+            result = {
+                "packageId": agent_result.package_id,
+                "workspace": bridge,
+                "agentDeliveryReadiness": agent_result.delivery_readiness,
+                "stopReason": agent_result.stop_reason,
+                "totalTokens": agent_result.total_tokens,
+                "errors": agent_result.errors,
+            }
+            if args.finalize_after:
+                result["finalization"] = finalize_workspace_reports(out_dir)
+        elif args.build_ai_context:
             result = build_ai_context_artifacts(
                 payload,
                 AiContextOptions(
@@ -115,6 +152,7 @@ def main() -> int:
                     root_cause=args.root_cause,
                     remediate=args.remediate,
                     deliver=args.deliver,
+                    report_format=args.report_format,
                 )
             except DeliveryError as exc:
                 print(json.dumps({"deliverable": False, "error": {"code": exc.code, "message": str(exc)}, "deliveryReadiness": exc.acceptance}, ensure_ascii=False, indent=2))
@@ -128,7 +166,7 @@ def main() -> int:
     return 0
 
 
-def _transform_payload(payload: dict, *, normalize: bool, analyze: bool, hypothesize: bool, report: bool, root_cause: bool, remediate: bool, deliver: bool) -> dict | str:
+def _transform_payload(payload: dict, *, normalize: bool, analyze: bool, hypothesize: bool, report: bool, root_cause: bool, remediate: bool, deliver: bool, report_format: str = "html") -> dict | str:
     phase_kind = payload_phase(payload)
     operation = next((name for name, enabled in (
         ("deliver", deliver),
@@ -161,9 +199,11 @@ def _transform_payload(payload: dict, *, normalize: bool, analyze: bool, hypothe
         "report": 7,
         "deliver": 7,
     }[operation]
+    if operation == "report" and (phase_kind or 0) <= 3:
+        target_phase = 3
     result = run_until(payload, target_phase)
     if operation == "report":
-        return render_analysis_report(result)
+        return render_analysis_report_html(result) if report_format == "html" else render_analysis_report(result)
     if operation == "deliver":
         return render_final_delivery(result)
     return result

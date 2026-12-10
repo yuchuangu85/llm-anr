@@ -76,8 +76,8 @@
 5. Logcat/AnrManager 槽位引用 `logcat.txt` 时，必须读取该工作区同目录下的 `logcat.txt`。
 6. 回复前必须把综合结论写回最终 ANR 综合分析槽位（`#### AI Analysis — 最终 ANR 综合分析`）。
 7. 填完四个槽位后，必须运行 `python3 scripts/reconstruct_anr.py <context-root|group-directory|anr_analysis.md>` 刷新各组独立重建产物，不重新提取证据、不改写 AI 槽位。
-8. 按[统一报告验收](#report-acceptance-and-finalization)运行 `--finalize` 显式刷新、验收并写逐组回执；只需预检时运行只读的 `--validate-report`，两者均支持 `--review-record <JSON>`。
-9. 最终输出结构化报告：时间线、直接阻塞点、候选根因链排序、证据质量、修复建议，并交付各组的 `anr_analysis.md`、已刷新的 `anr_reconstruction.md` / `anr_reconstruction.json`、`acceptance.json` 路径及就绪状态；未通过组单独列出，不把部分成功当成全部交付。
+8. 按[统一报告验收](#report-acceptance-and-finalization)运行 `--finalize` 显式刷新、验收、写逐组回执并为通过组生成 HTML；只需预检时运行只读的 `--validate-report`，两者均支持 `--review-record <JSON>`。
+9. 最终输出结构化报告：时间线、直接阻塞点、候选根因链排序、证据质量、修复建议，优先交付通过组的 `anr_report.html` 链接（`artifactPaths.reportHtml`），同时提供四槽底稿 `anr_analysis.md`、已刷新的 `anr_reconstruction.md` / `anr_reconstruction.json`、`acceptance.json` 路径及就绪状态；未通过组单独列出，不把部分成功当成全部交付。
 
 ## 快速开始：生成 AI 分析工作区
 
@@ -112,6 +112,7 @@ python3 -m anr_evidence --build-ai-context <bugreport_dir_or_archive_or_fixture>
 - `logcat.txt` 保存当前单个 ANR 组的过滤后 logcat 行。
 - `anr_reconstruction.md` 和 `anr_reconstruction.json` 是独立的证据驱动 ANR 过程重建产物，默认先基于日志生成，AI 槽位未填不阻止输出。每个 ANR 组独立保留 `<group-id>/anr_reconstruction.md`，不生成跨组汇总的重建 Markdown。`index.json` 通过各组的 `artifactPaths.reconstruction` / `artifactPaths.reconstructionJson` 暴露路径；原四个分析槽位和 `logcat.txt` 保持不变。
 - `<group-id>/acceptance.json` 仅在显式 finalize 时生成，在此之前可不存在；它是内容绑定的验收回执，不是额外 Markdown 或第五个分析槽位。
+- `<group-id>/anr_report.html` 由 `--finalize` 为通过组生成，内嵌完整的分析 Markdown、该组筛选后的 Logcat 以及独立重建 Markdown，可在一个离线页面核对日志、分析、综合结论和复现模型。HTML 不替代底稿或验收回执。已有四槽 Markdown 的组也可直接运行 `--finalize`，无需重新提取日志。
 - 顶层旧式 `cache.md`、`ai_prompt.md`、`summary.json` 不再是主流程产物；生成产物时会清理陈旧文件。
 
 重建区分 `observed`（日志观察）、`inferred`（机制或 AI 假设）、`unknown`（缺口）：

@@ -27,6 +27,15 @@ ANRMANAGER_LINE_RE = re.compile(
     r"(?:\b[A-Z]/AnrManager\(\s*\d+\):|\b[A-Z]\s+AnrManager:|\bAnrManager:)"
 )
 _START_ANR_DUMP_RE = re.compile(r"AnrManager(?:\(\s*\d+\))?\s*:\s*startAnrDump\b", re.IGNORECASE)
+_AOSP_AM_LINE_RE = re.compile(r"(?:\b[A-Z]/ActivityManager\(\s*\d+\):|\b[A-Z]\s+ActivityManager:|\bActivityManager:)")
+_AOSP_AM_ANR_START_RE = re.compile(r"ActivityManager(?:\(\s*\d+\))?\s*:\s*ANR in\s+", re.IGNORECASE)
+_AOSP_AM_ANR_BODY_RE = re.compile(
+    r"(?:^ANR in |^PID:\s*\d+|^Reason:|^ErrorId:|^Frozen:|^Parent:|^Load:|^CPU usage from |^\+?\d+(?:\.\d+)?%\s+\d+/|^\d+(?:\.\d+)?%\s+TOTAL:|^-----\s*(?:Output|End output)\s+from\s+/proc/pressure/|^(?:some|full)\s+avg10=)",
+    re.IGNORECASE,
+)
+_MONOTONIC_PREFIX_RE = re.compile(r"^\s*(?:<\d+>)?\s*\[\s*(?P<mono>\d+\.\d+)\s*\]")
+_CONTINUATION_LINE_RE = re.compile(r"^(?:\s+|at\s+|Caused by:|\.\.\.\s+\d+\s+more)")
+_MAX_CONTINUATION_LINES = 25
 DEFAULT_TIMESTAMP_YEAR = datetime.now().year
 
 EVENT_LOG_TAG_PATTERNS = (
@@ -143,6 +152,8 @@ LOGCAT_SIGNAL_PATTERNS = frozenset(
         "system_server",
         "slow operation",
         "slow binder transaction",
+        "syncbarrier",
+        "postsyncbarrier",
         "timeout",
         "not responding",
     }
@@ -359,6 +370,55 @@ def filter_timestamp_window(
     )
 
 
+def calibrate_monotonic_clock(content: str) -> datetime | None:
+    """Derive approximate wall-clock boot time from monotonic kernel log lines carrying a wall-clock timestamp."""
+    if not content:
+        return None
+    for line in iter_text_lines(content, skip_empty=True):
+        mono_match = _MONOTONIC_PREFIX_RE.match(line)
+        if not mono_match:
+            continue
+        wall_dt = parse_log_timestamp(line[mono_match.end():])
+        if wall_dt is None:
+            continue
+        try:
+            mono_seconds = float(mono_match.group("mono"))
+        except ValueError:
+            continue
+        return wall_dt - timedelta(seconds=mono_seconds)
+    return None
+
+
+def _parse_kernel_monotonic_timestamp(line: str, boot_wall_dt: datetime | None) -> datetime | None:
+    ts = parse_log_timestamp(line)
+    if ts is not None:
+        return ts
+    if boot_wall_dt is None:
+        return None
+    mono_match = _MONOTONIC_PREFIX_RE.match(line)
+    if not mono_match:
+        return None
+    try:
+        mono_seconds = float(mono_match.group("mono"))
+    except ValueError:
+        return None
+    return boot_wall_dt + timedelta(seconds=mono_seconds)
+
+
+def _align_timestamp_year(ts: datetime, anchor_dt: datetime) -> datetime:
+    """Handle Dec 31 -> Jan 1 year rollover when logs omit explicit years."""
+    if abs((ts - anchor_dt).total_seconds()) <= 180 * 86400:
+        return ts
+    for candidate_year in (anchor_dt.year - 1, anchor_dt.year, anchor_dt.year + 1):
+        try:
+            shifted = ts.replace(year=candidate_year)
+        except ValueError:
+            continue
+        if abs((shifted - anchor_dt).total_seconds()) <= 180 * 86400:
+            return shifted
+    return ts
+
+
 def filter_prepared_timestamp_window(
     prepared_lines: list[tuple[datetime | None, str]],
     anchor_dt: datetime | None,
@@ -378,11 +438,25 @@ def filter_prepared_timestamp_window(
 
     start = anchor_dt - timedelta(seconds=spec.before_seconds)
     end = anchor_dt + timedelta(seconds=spec.after_seconds)
-    selected = [
-        line
-        for ts, line in prepared_lines
-        if ts is not None and start <= ts <= end and _line_matches_spec(line, spec)
-    ]
+    selected: list[str] = []
+    in_matched_entry = False
+    continuation_count = 0
+    for ts, line in prepared_lines:
+        if ts is None:
+            if in_matched_entry and continuation_count < _MAX_CONTINUATION_LINES and _CONTINUATION_LINE_RE.match(line):
+                selected.append(line)
+                continuation_count += 1
+            else:
+                in_matched_entry = False
+            continue
+        aligned = _align_timestamp_year(ts, anchor_dt)
+        if start <= aligned <= end and _line_matches_spec(line, spec):
+            selected.append(line)
+            in_matched_entry = True
+            continuation_count = 0
+        else:
+            in_matched_entry = False
+            continuation_count = 0
     if selected:
         return FilterResult(selected, warnings)
 
@@ -416,7 +490,13 @@ def filter_timestamp_windows(
             for _, _, fallback_label in window_specs
         ]
 
-    windows: list[tuple[int, datetime, datetime, LogFilterSpec] | None] = []
+    use_kernel_calibration = (
+        timestamp_parser is parse_log_timestamp
+        and any(spec.source_kind == "kernel_log" for _, spec, _ in window_specs)
+    )
+    boot_wall_dt = calibrate_monotonic_clock(content) if use_kernel_calibration else None
+
+    windows: list[tuple[int, datetime, datetime, datetime, LogFilterSpec] | None] = []
     for idx, (anchor_dt, spec, _fallback_label) in enumerate(window_specs):
         if anchor_dt is None:
             warnings[idx].append({"code": "missing-anchor", "message": "Primary anchor missing; full source fallback retained."})
@@ -424,35 +504,57 @@ def filter_timestamp_windows(
             continue
         windows.append((
             idx,
+            anchor_dt,
             anchor_dt - timedelta(seconds=spec.before_seconds),
             anchor_dt + timedelta(seconds=spec.after_seconds),
             spec,
         ))
 
+    active_continuation = [False] * len(window_specs)
+    continuation_counts = [0] * len(window_specs)
+
     for line in iter_text_lines(content, skip_empty=True):
         if len(fallback_lines) < max_fallback_lines:
             fallback_lines.append(line)
-        ts = timestamp_parser(line)
+        ts = _parse_kernel_monotonic_timestamp(line, boot_wall_dt) if boot_wall_dt is not None else timestamp_parser(line)
         if ts is None:
+            if _CONTINUATION_LINE_RE.match(line):
+                for idx in range(len(window_specs)):
+                    if active_continuation[idx] and continuation_counts[idx] < _MAX_CONTINUATION_LINES:
+                        selected[idx].append(line)
+                        continuation_counts[idx] += 1
+                    else:
+                        active_continuation[idx] = False
+            else:
+                for idx in range(len(window_specs)):
+                    active_continuation[idx] = False
             continue
         for window in windows:
             if window is None:
                 continue
-            idx, start, end, spec = window
-            if start <= ts <= end and _line_matches_spec(line, spec):
+            idx, anchor_dt, start, end, spec = window
+            aligned = _align_timestamp_year(ts, anchor_dt)
+            if start <= aligned <= end and _line_matches_spec(line, spec):
                 selected[idx].append(line)
+                active_continuation[idx] = True
+                continuation_counts[idx] = 0
+            else:
+                active_continuation[idx] = False
+                continuation_counts[idx] = 0
 
     results: list[FilterResult] = []
     for idx, (anchor_dt, _spec, fallback_label) in enumerate(window_specs):
         if anchor_dt is None:
             results.append(FilterResult(fallback_lines[:max_fallback_lines], warnings[idx]))
             continue
+        meta = {"monotonicClockCalibrated": True} if boot_wall_dt is not None else {}
         if selected[idx]:
-            results.append(FilterResult(selected[idx], warnings[idx]))
+            results.append(FilterResult(selected[idx], warnings[idx], metadata=meta))
         else:
             results.append(FilterResult(
                 [],
                 warnings[idx] + [{"code": "empty-anchor-window", "message": f"No timestamped lines matched anchor window for {fallback_label}; no fallback lines retained because they would be outside the ANR window."}],
+                metadata=meta,
             ))
     return results
 
@@ -690,7 +792,11 @@ def extract_anrmanager_blocks(
         if _is_anrmanager_line(line)
     ]
     if not anr_lines:
-        return []
+        return _extract_aosp_activitymanager_anr_blocks(
+            content,
+            package_name,
+            timestamp_parser=timestamp_parser,
+        )
 
     ranges: dict[tuple[int, int], AnrManagerBlock] = {}
     for pos, (line_idx, line) in enumerate(anr_lines):
@@ -778,6 +884,71 @@ def extract_anrmanager_block(
 
 def _is_anrmanager_line(line: str) -> bool:
     return bool(ANRMANAGER_LINE_RE.search(line))
+
+
+def _extract_aosp_activitymanager_anr_blocks(
+    content: str,
+    package_name: str | None = None,
+    *,
+    timestamp_parser: TimestampParser = parse_log_timestamp,
+) -> list[AnrManagerBlock]:
+    """Fallback extractor for standard AOSP/Qualcomm ``ActivityManager: ANR in`` blocks."""
+    am_lines = [
+        (idx, line.strip())
+        for idx, line in enumerate(iter_text_lines(content))
+        if _AOSP_AM_LINE_RE.search(line)
+    ]
+    if not am_lines:
+        return []
+    blocks: list[AnrManagerBlock] = []
+    pos = 0
+    while pos < len(am_lines):
+        line_idx, line = am_lines[pos]
+        if not _AOSP_AM_ANR_START_RE.search(line):
+            pos += 1
+            continue
+        if package_name and package_name not in line:
+            pos += 1
+            continue
+        start_idx = line_idx
+        start_ts = timestamp_parser(line)
+        collected = [line]
+        end_idx = line_idx
+        saw_total = False
+        cur = pos + 1
+        while cur < len(am_lines):
+            next_idx, next_line = am_lines[cur]
+            if _AOSP_AM_ANR_START_RE.search(next_line):
+                break
+            next_ts = timestamp_parser(next_line)
+            if start_ts is not None and next_ts is not None and abs((next_ts - start_ts).total_seconds()) > 5:
+                break
+            payload = _AOSP_AM_LINE_RE.split(next_line, maxsplit=1)[-1].strip()
+            if _AOSP_AM_ANR_BODY_RE.match(payload):
+                collected.append(next_line)
+                end_idx = next_idx
+                if "total:" in payload.lower():
+                    saw_total = True
+                cur += 1
+                continue
+            if saw_total:
+                break
+            cur += 1
+            if cur - pos > 8:
+                break
+        if len(collected) >= 2:
+            blocks.append(AnrManagerBlock(
+                lines=collected,
+                matched_anchor=line,
+                anchor_dt=start_ts,
+                start_dt=_first_timestamp(collected, timestamp_parser),
+                end_dt=_last_timestamp(collected, timestamp_parser),
+                start_line_index=start_idx,
+                end_line_index=end_idx,
+                anchor_priority=2,
+            ))
+        pos = max(pos + 1, cur)
+    return blocks
 
 
 def _anrmanager_anchor_priority(lowered_line: str) -> int:

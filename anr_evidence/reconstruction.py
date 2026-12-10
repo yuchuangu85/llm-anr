@@ -672,6 +672,7 @@ def refresh_reconstruction(input_path: str | Path, *, ai_report: dict[str, Any] 
                 continue
             update = by_id[group["id"]]
             group.setdefault("artifactPaths", {}).update(update["artifactPaths"])
+            group["artifactPaths"].pop("reportHtml", None)
             group["analysisSlots"] = update["analysisSlots"]
             group["analysisComplete"] = all(status == "filled" for status in update["analysisSlots"].values())
             group["deliveryReadiness"] = {"status": "blocked", "reason": "REPORT_REQUIRES_VALIDATION"}

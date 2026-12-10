@@ -10,11 +10,20 @@ from .ai_agent import (
     ProviderConfig,
     ProviderKind,
     ReProbeRequest,
+    load_relevant_skill_guidance,
     run_ai_agent_analysis,
     run_ai_agent_from_cli,
+    write_agent_result_to_workspace,
 )
 from .anr_strategy import ANR_TYPE_STRATEGIES, AnrTypeStrategy, infer_anr_type, strategy_for_package
-from .anrmanager_parser import parse_anrmanager_block
+from .anrmanager_parser import classify_anr_reason, parse_anrmanager_block
+from .dumpsys_parser import (
+    build_dumpsys_summary,
+    parse_binder_logs,
+    parse_dumpsys_activity,
+    parse_dumpsys_input,
+    parse_dumpsys_window,
+)
 from .log_filter import AnrManagerBlock, extract_anrmanager_blocks
 from .root_cause_hints import (
     ROOT_CAUSE_PATTERN_LABELS,
@@ -66,6 +75,7 @@ from .normalizer import normalize_evidence_package
 from .remediation import generate_remediation_drafts
 from .replay import archive_replay_session, build_replay_index, compare_replay_sessions, evaluate_replay_diff, run_replay_manifest
 from .reporter import render_analysis_report
+from .html_report import render_analysis_report_html
 from .root_cause import generate_root_cause_report
 from .time_norm import TimeNormalizedLine, compute_delta_t, compute_delta_t_for_group
 from .reconstruction import build_reconstruction, render_reconstruction_markdown, refresh_reconstruction
@@ -111,8 +121,10 @@ __all__ = [
     "ProviderConfig",
     "ProviderKind",
     "ReProbeRequest",
+    "load_relevant_skill_guidance",
     "run_ai_agent_analysis",
     "run_ai_agent_from_cli",
+    "write_agent_result_to_workspace",
     # ai_context
     "AiContextOptions",
     "AiContextResult",
@@ -133,6 +145,13 @@ __all__ = [
     "strategy_for_package",
     # anrmanager_parser
     "parse_anrmanager_block",
+    "classify_anr_reason",
+    # dumpsys & binder_logs
+    "build_dumpsys_summary",
+    "parse_dumpsys_input",
+    "parse_dumpsys_window",
+    "parse_dumpsys_activity",
+    "parse_binder_logs",
     "AnrManagerBlock",
     "extract_anrmanager_blocks",
     # root_cause_hints
@@ -206,6 +225,7 @@ __all__ = [
     "build_replay_index",
     # reporter
     "render_analysis_report",
+    "render_analysis_report_html",
     # root_cause
     "generate_root_cause_report",
     # time_norm

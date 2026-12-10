@@ -23,7 +23,7 @@ from typing import Any
 # The payload is what we parse; we strip the leading log header.
 _LOG_PREFIX_RE = re.compile(
     r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+"
-    r"(?:(?:\S+\s+){2,3}[A-Z]\s+AnrManager:|[A-Z]/AnrManager\(\s*\d+\):)\s*"
+    r"(?:(?:\S+\s+){2,3}[A-Z]\s+(?:AnrManager|ActivityManager):|[A-Z]/(?:AnrManager|ActivityManager)\(\s*\d+\):)\s*"
 )
 _LOAD_RE = re.compile(
     r"^Load:\s*(?P<load1>[\d.]+)\s*/\s*(?P<load5>[\d.]+)\s*/\s*(?P<load15>[\d.]+)"
@@ -50,6 +50,8 @@ _REASON_RE = re.compile(
 )
 _REASON_LINE_RE = re.compile(r"^Reason:\s*(?P<reason>.+)")
 _ANR_IN_RE = re.compile(r"^ANR in (?P<package>[^\s,(]+)")
+_PID_LINE_RE = re.compile(r"^PID:\s*(?P<pid>\d+)\b")
+_FROZEN_LINE_RE = re.compile(r"^Frozen:\s*(?P<frozen>true|false)\b", re.IGNORECASE)
 _TRACES_FILE_RE = re.compile(r"(?:mTracesFile|tracesFile)\s*=\s*(?P<path>\S+)")
 
 
@@ -70,12 +72,14 @@ def parse_anrmanager_block(lines: list[str]) -> dict[str, Any]:
         "memoryPressure": {"some": None, "full": None},
         "cpuWindow": None,
         "cpuWindows": [],
+        "cpuWindowDegenerate": False,
         "cpuTotal": None,
         "cpuTopProcesses": [],
         "highCpuProcessesOver90": [],
         "anrReason": None,
         "anrPackage": None,
         "anrPid": None,
+        "frozen": None,
         "tracesFilePath": None,
         "derivedHints": [],
     }
@@ -115,14 +119,17 @@ def parse_anrmanager_block(lines: list[str]) -> dict[str, Any]:
 
         cpu_window_match = _CPU_WINDOW_RE.match(payload)
         if cpu_window_match:
+            from_ms = int(cpu_window_match.group("from_ms"))
+            to_ms = int(cpu_window_match.group("to_ms"))
             summary["cpuWindow"] = {
-                "fromMsAgo": int(cpu_window_match.group("from_ms")),
-                "toMsAgo": int(cpu_window_match.group("to_ms")),
+                "fromMsAgo": from_ms,
+                "toMsAgo": to_ms,
             }
             current_cpu_window = {
-                "fromMsAgo": int(cpu_window_match.group("from_ms")),
-                "toMsAgo": int(cpu_window_match.group("to_ms")),
+                "fromMsAgo": from_ms,
+                "toMsAgo": to_ms,
                 "direction": cpu_window_match.group("direction"),
+                "degenerate": from_ms == to_ms,
                 "processes": [],
                 "total": None,
             }
@@ -175,10 +182,20 @@ def parse_anrmanager_block(lines: list[str]) -> dict[str, Any]:
         if anr_in_match:
             summary["anrPackage"] = anr_in_match.group("package").strip()
 
+        pid_line_match = _PID_LINE_RE.match(payload)
+        if pid_line_match and summary["anrPid"] is None:
+            summary["anrPid"] = int(pid_line_match.group("pid"))
+
+        frozen_match = _FROZEN_LINE_RE.match(payload)
+        if frozen_match:
+            summary["frozen"] = frozen_match.group("frozen").lower() == "true"
+
         traces_match = _TRACES_FILE_RE.search(payload)
         if traces_match:
             summary["tracesFilePath"] = traces_match.group("path").strip()
 
+    if summary["cpuWindows"]:
+        summary["cpuWindowDegenerate"] = all(win.get("degenerate") for win in summary["cpuWindows"])
     summary["cpuTopProcesses"].sort(key=lambda item: -item["totalPct"])
     summary["highCpuProcessesOver90"] = [
         process for process in summary["cpuTopProcesses"]
@@ -210,6 +227,45 @@ def _derive_hints(summary: dict[str, Any]) -> list[dict[str, Any]]:
     """
 
     hints: list[dict[str, Any]] = []
+
+    if summary.get("cpuWindowDegenerate"):
+        win = summary.get("cpuWindow") or {}
+        hints.append({
+            "id": "ANR_CPU_WINDOW_DEGENERATE",
+            "category": "system",
+            "severity": "info",
+            "confidence": "strong",
+            "scope": "global",
+            "cpuWindow": win,
+            "message": (
+                f"AnrManager/ActivityManager CPU 采样窗口退化为 0ms "
+                f"(from {win.get('fromMsAgo')}ms to {win.get('toMsAgo')}ms ago)："
+                "`CPU TOTAL: 0.0%` 属于采样缺口，不能当作整机 CPU 空闲的证据，应结合 PSI 与 Top 进程旁证。"
+            ),
+            "wikiRefs": ["wiki/AnrManager.md"],
+            "nextActions": [
+                "结合 PSI cpu/io/memory 与 logcat/kernel 旁证判断系统负载",
+                "在证据质量中标注 CPU 采样窗口为空的缺口",
+            ],
+        })
+
+    if summary.get("frozen") is True:
+        hints.append({
+            "id": "ANR_TARGET_PROCESS_FROZEN",
+            "category": "system",
+            "severity": "warning",
+            "confidence": "strong",
+            "scope": "target_process",
+            "message": (
+                f"ANR 诊断块明确记录目标进程 {summary.get('anrPackage') or '?'} 处于 Frozen=true（CachedAppOptimizer 冻结态）："
+                "需重点排查进程冻结/解冻竞态或向已冻结进程发送同步 Binder/广播导致的假死。"
+            ),
+            "wikiRefs": ["wiki/AnrManager.md"],
+            "nextActions": [
+                "核对 EventLog 中的 am_freeze / am_unfreeze 时间戳与 ANR 触发顺序",
+                "排查 CachedAppOptimizer / Freezer 冻结策略与同步 IPC 交互",
+            ],
+        })
 
     # CPU saturation: TOTAL >= 90% during the ANR window strongly suggests
     # CPU starvation; the offending process is the top entry by totalPct.
@@ -378,23 +434,7 @@ def _derive_hints(summary: dict[str, Any]) -> list[dict[str, Any]]:
     # ANR reason classification — convert the free-text into a typed hint
     reason = summary.get("anrReason")
     if reason:
-        reason_lower = reason.lower()
-        if "input dispatching" in reason_lower:
-            classified = "input_dispatching_timeout"
-        elif "no focused window" in reason_lower or "focused window" in reason_lower:
-            classified = "no_focus_window"
-        elif "broadcast" in reason_lower:
-            classified = "broadcast_timeout"
-        elif "provider" in reason_lower:
-            classified = "content_provider_timeout"
-        elif "jobservice" in reason_lower or "jobscheduler" in reason_lower or "onstartjob" in reason_lower or "onstopjob" in reason_lower:
-            classified = "job_scheduler_timeout"
-        elif "watchdog" in reason_lower or "swt" in reason_lower:
-            classified = "system_watchdog_swt"
-        elif "executing service" in reason_lower or "service" in reason_lower:
-            classified = "service_timeout"
-        else:
-            classified = "unknown"
+        classified = classify_anr_reason(reason)
         legacy_anr_type = "provider_timeout" if classified == "content_provider_timeout" else classified
         hints.append({
             "id": "ANR_REASON_CLASSIFIED",
@@ -417,4 +457,60 @@ def _derive_hints(summary: dict[str, Any]) -> list[dict[str, Any]]:
     return hints
 
 
-__all__ = ["parse_anrmanager_block"]
+_NO_FOCUS_REASON_NEEDLES = (
+    "does not have a focused window",
+    "no focused window",
+    "no focus window",
+    "focused window is null",
+    "no window has focus",
+)
+
+
+def classify_anr_reason(reason: str | None) -> str:
+    """Classify a single ANR reason or anchor line into a canonical ANR type.
+
+    Checks ``no_focus_window`` before generic ``input_dispatching_timeout``
+    because standard AOSP no-focus-window reasons are wrapped inside
+    ``Input dispatching timed out (Application does not have a focused window)``.
+    """
+    if not reason:
+        return "unknown"
+    reason_lower = reason.lower()
+    if any(needle in reason_lower for needle in _NO_FOCUS_REASON_NEEDLES) or "focused window" in reason_lower:
+        return "no_focus_window"
+    if (
+        "input dispatching" in reason_lower
+        or "waiting because the touched window has not finished processing" in reason_lower
+        or ("is not responding" in reason_lower and "waited" in reason_lower)
+    ):
+        return "input_dispatching_timeout"
+    if "broadcast" in reason_lower:
+        return "broadcast_timeout"
+    if "provider" in reason_lower:
+        return "content_provider_timeout"
+    if (
+        "jobservice" in reason_lower
+        or "jobscheduler" in reason_lower
+        or "onstartjob" in reason_lower
+        or "onstopjob" in reason_lower
+    ):
+        return "job_scheduler_timeout"
+    if (
+        "watchdog" in reason_lower
+        or "swt" in reason_lower
+        or "blocked in monitor" in reason_lower
+        or "blocked in handler" in reason_lower
+        or "monitor checker" in reason_lower
+    ):
+        return "system_watchdog_swt"
+    if (
+        "executing service" in reason_lower
+        or "foreground service" in reason_lower
+        or "fgs did not start" in reason_lower
+        or "service" in reason_lower
+    ):
+        return "service_timeout"
+    return "unknown"
+
+
+__all__ = ["classify_anr_reason", "parse_anrmanager_block"]

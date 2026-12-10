@@ -33,9 +33,11 @@ TRACE_CORE_RE = re.compile(r"\bcore=(?P<core>-?\d+)")
 TRACE_HZ_RE = re.compile(r"\bHZ=(?P<hz>\d+)")
 TRACE_HELD_MUTEXES_RE = re.compile(r"\|\s+held mutexes=(?P<held>.*)")
 TRACE_WAITING_TO_LOCK_RE = re.compile(r"- waiting to lock <(?P<object>[^>]+)>.*held by thread (?P<owner_tid>\d+)")
+TRACE_PARKING_TO_WAIT_RE = re.compile(r"- parking to wait for\s+<(?P<object>[^>]+)>(?:\s+\(a\s+(?P<class>[^)]+)\))?")
 TRACE_WAITING_ON_RE = re.compile(r"- waiting on <(?P<object>[^>]+)>")
 TRACE_SLEEPING_ON_RE = re.compile(r"- sleeping on <(?P<object>[^>]+)>")
 TRACE_LOCKED_RE = re.compile(r"- locked <(?P<object>[^>]+)>")
+TRACE_DEBUG_STORE_RE = re.compile(r"^Debug Store:\s*(?P<payload>.+)$")
 # Coffman-style monitor states from the ART thread header. We treat any of
 # these as "actively blocked on a Java monitor", which is required for an
 # edge to participate in deadlock cycle detection.
@@ -104,7 +106,22 @@ def preprocess_trace_content(
     result_key = ("result", selected_index, max_lines)
     if cache is not None and result_key in cache:
         return cache[result_key]
-    result = _preprocess_selected_section(sections[selected_index], selected_index, len(sections), max_lines)
+    schedstat_delta = _compute_same_pid_schedstat_delta(sections, selected_index, stats)
+    result = _preprocess_selected_section(
+        sections[selected_index],
+        selected_index,
+        len(sections),
+        max_lines,
+        schedstat_delta=schedstat_delta,
+    )
+    result["companionProcessTraces"] = _extract_companion_process_traces(
+        sections,
+        selected_index,
+        stats,
+        anchor_dt=anchor_dt,
+        primary_pid=result.get("pid"),
+        primary_hints=result.get("traceHints"),
+    )
     if cache is not None:
         cache[result_key] = result
     return result
@@ -147,8 +164,203 @@ def _preprocess_sectionless(lines: list[str], max_lines: int) -> dict[str, Any]:
         "lockGraph": lock_graph,
         "deadlockHints": deadlock_hints,
         "traceHints": trace_hints,
+        "debugStore": parse_debug_store(lines),
+        "companionProcessTraces": [],
         "threadSummary": _build_thread_summary(threads, primary_thread, owner_thread, suspicious_threads),
     }
+
+
+def parse_debug_store(lines: list[str]) -> dict[str, Any] | None:
+    """Parse Android 15/16 ART trace header ``Debug Store:`` entries."""
+    for line in lines:
+        match = TRACE_DEBUG_STORE_RE.match(line.strip())
+        if not match:
+            continue
+        payload = match.group("payload").strip().rstrip(";")
+        header_part, sep, body_part = payload.partition("::")
+        if not sep:
+            continue
+        header_fields = [part.strip() for part in header_part.split(",")]
+        version = header_fields[0] if header_fields else None
+        base_ts: int | None = None
+        if len(header_fields) >= 3:
+            try:
+                base_ts = int(header_fields[2])
+            except ValueError:
+                base_ts = None
+        events: list[dict[str, Any]] = []
+        for raw_record in body_part.split("||"):
+            raw_record = raw_record.strip()
+            if not raw_record:
+                continue
+            item: dict[str, Any] = {"details": {}}
+            for field in raw_record.split(","):
+                key, _, value = field.partition(":")
+                key = key.strip()
+                value = value.strip()
+                if key == "ID":
+                    item["id"] = value
+                elif key == "C":
+                    item["category"] = value
+                elif key == "T":
+                    try:
+                        item["timestampMs"] = int(value)
+                    except ValueError:
+                        item["timestampMs"] = value
+                elif key == "N":
+                    item["name"] = value
+                elif key == "D":
+                    details: dict[str, str] = {}
+                    for pair in value.split(";"):
+                        dk, dsep, dv = pair.partition("=")
+                        if dsep and dk.strip():
+                            details[dk.strip()] = dv.strip()
+                    item["details"] = details
+            if item.get("name") or item.get("id"):
+                events.append(item)
+        return {
+            "version": version,
+            "baseTimestampMs": base_ts,
+            "eventCount": len(events),
+            "events": events[:20],
+        }
+    return None
+
+
+def _extract_companion_process_traces(
+    sections: list[list[str]],
+    selected_index: int,
+    stats: list[tuple[int, int, datetime | None, str, str | None]],
+    *,
+    anchor_dt: datetime | None = None,
+    primary_pid: str | None = None,
+    primary_hints: list[dict[str, Any]] | None = None,
+    limit: int = 2,
+    per_section_lines: int = 30,
+) -> list[dict[str, Any]]:
+    """Retain compact peer-process trace slices (system_server, surfaceflinger, blocked peers)."""
+    if len(sections) < 2:
+        return []
+    hint_ids = {h.get("id") for h in (primary_hints or []) if isinstance(h, dict)}
+    need_render_peer = "MAIN_RENDER_WAIT_FENCE" in hint_ids
+    candidates: list[tuple[tuple[Any, ...], int, str, str | None]] = []
+    seen_pids: set[str] = set()
+    if primary_pid:
+        seen_pids.add(primary_pid)
+
+    for idx, section in enumerate(sections):
+        if idx == selected_index:
+            continue
+        pid = _extract_pid(section)
+        if pid and pid in seen_pids:
+            continue
+        signal_hits, _main_hits, section_ts, _ts_key, proc_name = stats[idx]
+        proc_lower = (proc_name or "").lower()
+        is_system_server = proc_lower == "system_server"
+        is_surfaceflinger = "surfaceflinger" in proc_lower or "composer" in proc_lower
+        anchor_distance = abs((section_ts - anchor_dt).total_seconds()) if (section_ts and anchor_dt) else float("inf")
+        if anchor_distance > 120 and not (is_system_server or is_surfaceflinger):
+            continue
+        role_rank = (
+            0 if (need_render_peer and is_surfaceflinger) else
+            1 if is_system_server else
+            2 if is_surfaceflinger else
+            3 if signal_hits > 0 else
+            4
+        )
+        if role_rank >= 4:
+            continue
+        if pid:
+            seen_pids.add(pid)
+        candidates.append(((role_rank, anchor_distance, -signal_hits, proc_lower), idx, pid or "", proc_name))
+
+    candidates.sort(key=lambda item: item[0])
+    companions: list[dict[str, Any]] = []
+    for _rank, idx, pid, proc_name in candidates[:limit]:
+        section = sections[idx]
+        full_threads = extract_trace_threads(section)
+        lock_graph = _build_lock_graph(full_threads)
+        deadlock_hints = _emit_deadlock_hints(lock_graph, full_threads)
+        priority_tids = _collect_priority_tids(lock_graph, deadlock_hints)
+        display_section = _trim_section_at_first_dump_latency(section)
+        compacted = compact_trace_section(
+            display_section,
+            max_lines=per_section_lines,
+            priority_tids=priority_tids,
+        )
+        section_ts = stats[idx][2]
+        companions.append({
+            "sectionIndex": idx,
+            "pid": pid or _extract_pid(section),
+            "processName": proc_name or _extract_process_name(section),
+            "timestamp": _timestamp_to_raw(section_ts) if section_ts else None,
+            "compactedLines": compacted,
+            "deadlockHints": deadlock_hints,
+            "threadCount": len(full_threads),
+        })
+    return companions
+
+
+def _compute_same_pid_schedstat_delta(
+    sections: list[list[str]],
+    selected_index: int,
+    stats: list[tuple[int, int, datetime | None, str, str | None]],
+) -> dict[str, Any] | None:
+    """Compute window-level main-thread schedstat delta when two dumps exist for the same PID."""
+    if len(sections) < 2:
+        return None
+    selected_section = sections[selected_index]
+    selected_pid = _extract_pid(selected_section)
+    if not selected_pid:
+        return None
+    selected_threads = extract_trace_threads(selected_section)
+    selected_main = next((t for t in selected_threads if t.get("isMainThread")), None)
+    selected_sched = (selected_main or {}).get("schedstatParsed") if selected_main else None
+    if not selected_sched:
+        return None
+    selected_ts = stats[selected_index][2]
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    for idx, other_section in enumerate(sections):
+        if idx == selected_index:
+            continue
+        if _extract_pid(other_section) != selected_pid:
+            continue
+        other_threads = extract_trace_threads(other_section)
+        other_main = next((t for t in other_threads if t.get("isMainThread")), None)
+        other_sched = (other_main or {}).get("schedstatParsed") if other_main else None
+        if not other_sched:
+            continue
+        other_ts = stats[idx][2]
+        if selected_ts is not None and other_ts is not None:
+            dt = (selected_ts - other_ts).total_seconds()
+            if dt == 0:
+                continue
+            if dt > 0:
+                delta_run = selected_sched["runNs"] - other_sched["runNs"]
+                delta_wait = selected_sched["waitNs"] - other_sched["waitNs"]
+                delta_slices = selected_sched["timeSlices"] - other_sched["timeSlices"]
+            else:
+                delta_run = other_sched["runNs"] - selected_sched["runNs"]
+                delta_wait = other_sched["waitNs"] - selected_sched["waitNs"]
+                delta_slices = other_sched["timeSlices"] - selected_sched["timeSlices"]
+            gap = abs(dt)
+        else:
+            delta_run = abs(selected_sched["runNs"] - other_sched["runNs"])
+            delta_wait = abs(selected_sched["waitNs"] - other_sched["waitNs"])
+            delta_slices = abs(selected_sched["timeSlices"] - other_sched["timeSlices"])
+            gap = float(abs(selected_index - idx))
+        if delta_run < 0 or delta_wait < 0:
+            continue
+        candidates.append((gap, {
+            "deltaRunNs": int(delta_run),
+            "deltaWaitNs": int(delta_wait),
+            "deltaTimeSlices": int(max(0, delta_slices)),
+            "windowSeconds": round(gap, 3) if selected_ts is not None and other_ts is not None else None,
+        }))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
 
 
 def _preprocess_selected_section(
@@ -156,6 +368,8 @@ def _preprocess_selected_section(
     selected_index: int,
     section_count: int,
     max_lines: int,
+    *,
+    schedstat_delta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # Run lock graph + deadlock detection on the FULL selected section before
     # compaction strips threads — otherwise an owner in the cycle may be
@@ -165,7 +379,7 @@ def _preprocess_selected_section(
     full_cpu_summary = _build_cpu_summary(full_threads, full_primary_thread)
     lock_graph = _build_lock_graph(full_threads)
     deadlock_hints = _emit_deadlock_hints(lock_graph, full_threads)
-    native_poll_hints = _emit_native_poll_hints(full_threads, full_cpu_summary)
+    native_poll_hints = _emit_native_poll_hints(full_threads, full_cpu_summary, schedstat_delta=schedstat_delta)
     main_thread_pattern_hints = _emit_main_thread_pattern_hints(full_threads)
     trace_hints = list(deadlock_hints) + list(native_poll_hints) + list(main_thread_pattern_hints)
     # Pin every tid that participates in a cycle / chain so compaction never
@@ -204,6 +418,8 @@ def _preprocess_selected_section(
         "lockGraph": lock_graph,
         "deadlockHints": deadlock_hints,
         "traceHints": trace_hints,
+        "debugStore": parse_debug_store(selected_section),
+        "companionProcessTraces": [],
         "threadSummary": _build_thread_summary(threads, primary_thread, owner_thread, suspicious_threads),
     }
 
@@ -440,21 +656,38 @@ def _select_thread_blocks(
 def _thread_block_priority(
     block: list[str],
     priority_tids: set[str] | None = None,
-) -> tuple[int, int, int, int, int, str]:
+) -> tuple[int, int, int, int, int, int, str]:
     parsed = _parse_thread_header(block[0])
-    thread_name = parsed.get("name") if parsed else ""
-    tid = parsed.get("tid") if parsed else ""
+    thread_name = str(parsed.get("name") or "") if parsed else ""
+    tid = str(parsed.get("tid") or "") if parsed else ""
+    state_upper = str(parsed.get("state") or "").upper().rstrip(":") if parsed else ""
     joined = "\n".join(block).lower()
     is_main = thread_name == "main"
     is_priority = bool(priority_tids and tid in priority_tids)
     signal_hits = sum(1 for pattern in TRACE_SIGNAL_PATTERNS if pattern in joined)
-    native_poll = 0 if any(pattern in joined for pattern in ("epoll", "pollonce", "poll once")) else 1
-    binder = 0 if "binder" in joined else 1
+    is_idle_poll = any(
+        pattern in joined
+        for pattern in ("nativepollonce", "epoll_pwait", "epoll_wait", "pollonce", "poll once")
+    )
+    is_blocked_or_waiting = (
+        state_upper in {"BLOCKED", "MONITOR", "WAITING", "TIMEDWAITING", "TIMED_WAITING", "VMWAIT"}
+        or "state=d" in joined
+        or "waiting to lock" in joined
+        or "parking to wait for" in joined
+        or "waitforresponse" in joined
+    )
+    name_lower = thread_name.lower()
+    is_key_role = (
+        "renderthread" in name_lower
+        or name_lower.startswith("binder:")
+        or "binder" in joined
+    )
     return (
         0 if is_main else 1,
         0 if is_priority else 1,
-        native_poll,
-        binder,
+        0 if (is_blocked_or_waiting and not is_idle_poll) else 1,
+        0 if (is_key_role and not is_idle_poll) else 1,
+        1 if is_idle_poll else 0,
         -signal_hits,
         thread_name,
     )
@@ -532,7 +765,7 @@ def _extract_lock_owner_tid(block: list[str]) -> str | None:
 
 def _extract_wait_object(block: list[str]) -> str | None:
     for line in block:
-        for regex in (TRACE_WAITING_TO_LOCK_RE, TRACE_WAITING_ON_RE, TRACE_SLEEPING_ON_RE):
+        for regex in (TRACE_WAITING_TO_LOCK_RE, TRACE_PARKING_TO_WAIT_RE, TRACE_WAITING_ON_RE, TRACE_SLEEPING_ON_RE):
             match = regex.search(line)
             if match:
                 return match.group("object")
@@ -820,29 +1053,29 @@ def _emit_main_thread_pattern_hints(threads: list[dict[str, Any]]) -> list[dict[
 def _emit_native_poll_hints(
     threads: list[dict[str, Any]],
     cpu_summary: dict[str, Any],
+    *,
+    schedstat_delta: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Disambiguate the NativePollOnce trap.
+    """Disambiguate the NativePollOnce trap without misreading cumulative schedstat.
 
-    A trace dump captured exactly while the main thread is parked in
-    ``MessageQueue.nativePollOnce`` / ``epoll_pwait`` is by far the most
-    common single ANR fingerprint, but it has two completely different
-    root-cause classes:
+    In Linux/ART thread dumps, ``schedstat=(runNs, waitNs, slices)`` is
+    **cumulative since thread creation**, not CPU consumed during the ANR
+    window. Long-lived processes (Launcher, SystemUI, system_server, IM apps)
+    routinely accumulate hundreds or thousands of seconds of lifetime CPU even
+    when completely idle during an ANR window.
 
-    * **Truly idle** (NATIVE_POLL_IDLE_LIKELY, weak):
-        the queue is empty, the dump caught the looper between messages.
-        The trace is a "scapegoat" — the actual root cause is elsewhere
-        (CPU starvation, system pressure) or the app simply wasn't ANRing.
-
-    * **Busy but currently parked** (NATIVE_POLL_BUT_BUSY, strong):
-        the looper has been processing slow messages for the entire ANR
-        window; this snapshot caught it between two slow messages. AI
-        must NOT report "main thread idle" — the real cause is a
-        heavy-weight Looper handler / a stuck Choreographer barrier.
-
-    Heuristic uses the schedstat already computed in ``cpu_summary``:
-        runNs >> waitNs  → busy
-        runNs ≈ 0 and waitNs ≈ 0 → genuinely idle
-        Otherwise → idle-likely (weak)
+    Therefore:
+    * If two trace dumps for the same PID provide a true **window delta**
+      (``schedstat_delta``), classify directly on ``deltaRunNs`` / ``deltaWaitNs``.
+    * On a **single snapshot** only:
+      - Lifetime ``runNs <= 50ms`` and ``waitNs <= 50ms`` -> ``NATIVE_POLL_IDLE_LIKELY``
+        (safe upper bound: window delta cannot exceed lifetime total).
+      - Linux ``state=R`` (actively runnable at dump time) with significant
+        ``schedstat`` -> ``NATIVE_POLL_BUT_BUSY`` (``instant_runnable``).
+      - Otherwise (``state=S`` / unknown with cumulative lifetime ``schedstat``)
+        -> ``NATIVE_POLL_AMBIGUOUS`` (``cumulative_lifetime``); cross-source
+        fusion may promote it to ``NATIVE_POLL_BUT_BUSY`` when window-level
+        AnrManager CPU% or Looper slow-message evidence corroborates it.
     """
 
     main_thread = next((t for t in threads if t.get("isMainThread")), None)
@@ -860,18 +1093,97 @@ def _emit_native_poll_hints(
 
     run_ns = int(cpu_summary.get("mainThreadRunNs", 0) or 0)
     wait_ns = int(cpu_summary.get("mainThreadWaitNs", 0) or 0)
+    linux_state = (main_thread.get("linuxState") or "").strip().upper()
 
-    BUSY_RUN_NS = 200_000_000      # ≥200ms of CPU time captured ⇒ definitely working
-    BUSY_WAIT_NS = 1_000_000_000   # ≥1s wait_ns with significant run_ns ⇒ scheduler-starved while busy
-    IDLE_CEILING_NS = 50_000_000   # ≤50ms run_ns AND ≤50ms wait_ns ⇒ likely idle
-
-    is_busy = run_ns >= BUSY_RUN_NS or (wait_ns >= BUSY_WAIT_NS and run_ns > IDLE_CEILING_NS)
-    is_clearly_idle = run_ns <= IDLE_CEILING_NS and wait_ns <= IDLE_CEILING_NS
+    BUSY_RUN_NS = 200_000_000      # ≥200ms window delta (or instant-runnable) ⇒ busy
+    BUSY_WAIT_NS = 1_000_000_000   # ≥1s wait delta with significant run ⇒ scheduler-starved while busy
+    IDLE_CEILING_NS = 50_000_000   # ≤50ms run AND ≤50ms wait ⇒ likely idle
 
     main_label = _short_thread_label(main_thread, main_thread.get("tid", "?"))
     looper_frame = main_thread.get("looperFrame")
 
-    if is_busy:
+    if schedstat_delta is not None:
+        delta_run = int(schedstat_delta.get("deltaRunNs", 0) or 0)
+        delta_wait = int(schedstat_delta.get("deltaWaitNs", 0) or 0)
+        is_delta_busy = delta_run >= BUSY_RUN_NS or (delta_wait >= BUSY_WAIT_NS and delta_run > IDLE_CEILING_NS)
+        is_delta_idle = delta_run <= IDLE_CEILING_NS and delta_wait <= IDLE_CEILING_NS
+        if is_delta_busy:
+            return [{
+                "id": "NATIVE_POLL_BUT_BUSY",
+                "category": "main_block",
+                "severity": "warning",
+                "confidence": "strong",
+                "scope": "thread",
+                "anchorTid": main_thread.get("tid"),
+                "schedstat": {"runNs": run_ns, "waitNs": wait_ns},
+                "schedstatDelta": schedstat_delta,
+                "schedstatScope": "window_delta",
+                "looperFrame": looper_frame,
+                "message": (
+                    f"{main_label} 表面停在 nativePollOnce，但同进程多份 Trace 快照差值显示主线程"
+                    f" deltaRunNs={delta_run} / deltaWaitNs={delta_wait}，**窗口内确有显著 CPU/调度消耗**："
+                    "看似空闲实则在执行慢消息或消息洪水，不要误判为完全空闲。"
+                ),
+                "wikiRefs": [
+                    "wiki/ANR-trace文件分析.md",
+                    "wiki/MTK/swt/19.NativePollOnce.md",
+                ],
+                "nextActions": [
+                    "查 logcat 是否有 Looper 慢消息日志（Choreographer / Slow operation / Slow Looper）",
+                    "结合 EventLog 的 am_anr 时间戳与 AnrManager 窗口 CPU% 确认主线程慢消息阶段",
+                ],
+            }]
+        if is_delta_idle:
+            return [{
+                "id": "NATIVE_POLL_IDLE_LIKELY",
+                "category": "main_block",
+                "severity": "info",
+                "confidence": "weak",
+                "scope": "thread",
+                "anchorTid": main_thread.get("tid"),
+                "schedstat": {"runNs": run_ns, "waitNs": wait_ns},
+                "schedstatDelta": schedstat_delta,
+                "schedstatScope": "window_delta",
+                "looperFrame": looper_frame,
+                "message": (
+                    f"{main_label} 停在 nativePollOnce，且同进程多份 Trace 差值 "
+                    f"(deltaRunNs={delta_run}, deltaWaitNs={delta_wait}) 极小：**窗口内很可能消息队列空闲，trace 是替罪羊**。"
+                ),
+                "wikiRefs": ["wiki/ANR-trace文件分析.md"],
+                "nextActions": [
+                    "查 EventLog 的 am_anr reason 字段确认 ANR 类型",
+                    "查 AnrManager 块的 CPU usage 是否有其它进程吃 CPU",
+                    "查 logcat 是否有 InputDispatcher / WindowManager / SF 相关报错",
+                ],
+            }]
+        return [{
+            "id": "NATIVE_POLL_AMBIGUOUS",
+            "category": "main_block",
+            "severity": "info",
+            "confidence": "weak",
+            "scope": "thread",
+            "anchorTid": main_thread.get("tid"),
+            "schedstat": {"runNs": run_ns, "waitNs": wait_ns},
+            "schedstatDelta": schedstat_delta,
+            "schedstatScope": "window_delta",
+            "looperFrame": looper_frame,
+            "message": (
+                f"{main_label} 停在 nativePollOnce，同进程多份 Trace 差值 "
+                f"(deltaRunNs={delta_run}, deltaWaitNs={delta_wait}) 处于不明区间；建议结合旁证综合判断。"
+            ),
+            "wikiRefs": ["wiki/ANR-trace文件分析.md"],
+            "nextActions": [
+                "查 logcat / EventLog 找出 ANR 时刻的真实触发源",
+            ],
+        }]
+
+    is_clearly_idle = run_ns <= IDLE_CEILING_NS and wait_ns <= IDLE_CEILING_NS
+    is_instant_runnable_busy = (
+        linux_state == "R"
+        and (run_ns >= BUSY_RUN_NS or (wait_ns >= BUSY_WAIT_NS and run_ns > IDLE_CEILING_NS))
+    )
+
+    if is_instant_runnable_busy:
         return [{
             "id": "NATIVE_POLL_BUT_BUSY",
             "category": "main_block",
@@ -880,12 +1192,11 @@ def _emit_native_poll_hints(
             "scope": "thread",
             "anchorTid": main_thread.get("tid"),
             "schedstat": {"runNs": run_ns, "waitNs": wait_ns},
+            "schedstatScope": "instant_runnable",
             "looperFrame": looper_frame,
             "message": (
-                f"{main_label} 表面停在 nativePollOnce，但 schedstat 显示主线程"
-                f" runNs={run_ns} / waitNs={wait_ns}，**有显著 CPU 消耗**："
-                "看似空闲实则在执行历史消息（典型：Looper handler 慢、barrier 假死、消息洪水）。"
-                "**不要**把主线程判为空闲。"
+                f"{main_label} 虽停在 nativePollOnce 栈帧，但快照瞬间 Linux state=R（正在运行/就绪）且累计"
+                f" runNs={run_ns} / waitNs={wait_ns}：**刚唤醒或正在密集处理消息**，不要误判为完全空闲。"
             ),
             "wikiRefs": [
                 "wiki/ANR-trace文件分析.md",
@@ -893,7 +1204,7 @@ def _emit_native_poll_hints(
             ],
             "nextActions": [
                 "查 logcat 是否有 Looper 慢消息日志（Choreographer / Slow operation / Slow Looper）",
-                "结合 EventLog 的 am_anr 时间戳计算 ANR 窗口实际消息处理时长",
+                "结合 AnrManager 窗口内目标进程 CPU% 交叉验证",
             ],
         }]
 
@@ -906,9 +1217,10 @@ def _emit_native_poll_hints(
             "scope": "thread",
             "anchorTid": main_thread.get("tid"),
             "schedstat": {"runNs": run_ns, "waitNs": wait_ns},
+            "schedstatScope": "cumulative_lifetime",
             "looperFrame": looper_frame,
             "message": (
-                f"{main_label} 停在 nativePollOnce，且 schedstat (runNs={run_ns}, waitNs={wait_ns}) "
+                f"{main_label} 停在 nativePollOnce，且生命周期累计 schedstat (runNs={run_ns}, waitNs={wait_ns}) "
                 "极小：**很可能消息队列空闲，trace 是替罪羊**。"
                 "真实根因通常在系统压力 / 跨进程等待 / 渲染 GPU / 焦点窗口未就绪等其它源。"
             ),
@@ -928,14 +1240,19 @@ def _emit_native_poll_hints(
         "scope": "thread",
         "anchorTid": main_thread.get("tid"),
         "schedstat": {"runNs": run_ns, "waitNs": wait_ns},
+        "schedstatScope": "cumulative_lifetime",
         "looperFrame": looper_frame,
         "message": (
-            f"{main_label} 停在 nativePollOnce，schedstat (runNs={run_ns}, waitNs={wait_ns}) "
-            "处于不明区间：既非典型空闲也非显著繁忙；建议结合旁证综合判断。"
+            f"{main_label} 停在 nativePollOnce（Linux state={linux_state or 'unknown'}），单份快照的 "
+            f"schedstat (runNs={run_ns}, waitNs={wait_ns}) 属于**线程生命周期累计值**，"
+            "不能单独证明 ANR 窗口内主线程持续忙碌（常驻/长生命周期进程累计值天然偏大）；"
+            "须结合多份 Trace 差值、AnrManager 窗口 CPU% 或 Looper 慢消息旁证综合判断。"
         ),
         "wikiRefs": ["wiki/ANR-trace文件分析.md"],
         "nextActions": [
-            "查 logcat / EventLog 找出 ANR 时刻的真实触发源",
+            "查 AnrManager 有效 CPU 窗口中目标进程 CPU% 是否偏高",
+            "查 logcat 是否有 ANR 窗口内的 Looper 慢消息 / Choreographer 丢帧日志",
+            "查 EventLog 的 am_anr reason 与焦点/窗口状态判断 trace 是否为替罪羊",
         ],
     }]
 

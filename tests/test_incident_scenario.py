@@ -279,9 +279,13 @@ class IncidentScenarioTests(unittest.TestCase):
                         [sys.executable, "-m", "anr_evidence", operation, str(fixture)],
                         cwd=root, capture_output=True, text=True, check=True, env=env,
                     )
-                    self.assertIn("## ANR 发生模型", completed.stdout)
-                    self.assertIn("## 模拟操作步骤", completed.stdout)
-                    self.assertEqual("## 超时输入事件" in completed.stdout, anr_type in {"input_dispatching_timeout", "no_focus_window"})
+                    if operation == "--report":
+                        self.assertIn("ANR occurrence model", completed.stdout)
+                        self.assertIn("Simulation steps", completed.stdout)
+                    else:
+                        self.assertIn("## ANR 发生模型", completed.stdout)
+                        self.assertIn("## 模拟操作步骤", completed.stdout)
+                        self.assertEqual("## 超时输入事件" in completed.stdout, anr_type in {"input_dispatching_timeout", "no_focus_window"})
                 context = Path(tmp) / "context"
                 subprocess.run(
                     [sys.executable, "scripts/anr_to_ai.py", str(fixture), "--out-dir", str(context), "--anr-type", anr_type],

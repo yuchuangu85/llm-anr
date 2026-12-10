@@ -192,6 +192,75 @@ def _fallback_config(anr_type: str) -> dict[str, Any]:
     }
 
 
+_BROADCAST_ACT_RE = re.compile(r"\bact=([^\s},]+)")
+_COMPONENT_RE = re.compile(r"(?:\bcmp=|\bexecuting service\s+|\bpublishing content providers\s+|\bJobServiceContext timeout\s+)([A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+)")
+_WATCHDOG_BLOCKED_RE = re.compile(r"Blocked in (?:handler|monitor)\s+on\s+([^,.;\n]+)", re.IGNORECASE)
+_FREEZER_SIGNAL_RE = re.compile(r"\b(?:am_freeze|am_unfreeze|CachedAppOptimizer|Frozen:\s*true|frozen\s+binder|transaction\s+failed.*frozen)\b", re.IGNORECASE)
+
+
+def _extract_non_input_details(
+    anr_type: str,
+    anchor_line: str,
+    observations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Extract conservative structured metadata for non-input ANR types and Freezer signals."""
+    combined_lines = [anchor_line] + [str(item.get("rawLine") or "") for item in observations]
+    combined_lower = "\n".join(combined_lines).lower()
+    details: dict[str, Any] = {}
+
+    if anr_type == "broadcast_timeout":
+        act = _BROADCAST_ACT_RE.search(anchor_line)
+        cmp_match = _COMPONENT_RE.search(anchor_line)
+        details["intentAction"] = act.group(1) if act else None
+        details["receiverComponent"] = cmp_match.group(1) if cmp_match else None
+        details["goAsyncMentioned"] = ("goasync" in combined_lower or "pendingresult" in combined_lower)
+    elif anr_type == "service_timeout":
+        cmp_match = _COMPONENT_RE.search(anchor_line)
+        details["serviceComponent"] = cmp_match.group(1) if cmp_match else None
+        if "shortservice" in combined_lower or "short service" in combined_lower:
+            subtype = "short_service_timeout"
+        elif "datasync" in combined_lower or "data_sync" in combined_lower:
+            subtype = "data_sync_fgs_timeout"
+        elif "foreground service" in combined_lower or "fgs did not start" in combined_lower:
+            subtype = "foreground_service_start_timeout"
+        else:
+            subtype = "service_lifecycle_timeout"
+        details["serviceSubtype"] = subtype
+    elif anr_type == "content_provider_timeout":
+        cmp_match = _COMPONENT_RE.search(anchor_line)
+        details["providerComponent"] = cmp_match.group(1) if cmp_match else None
+        details["providerBranch"] = (
+            "publish_timeout" if "publishing content provider" in combined_lower
+            else "query_or_crud_not_responding"
+        )
+    elif anr_type == "job_scheduler_timeout":
+        cmp_match = _COMPONENT_RE.search(anchor_line)
+        details["jobComponent"] = cmp_match.group(1) if cmp_match else None
+        if "setnotification" in combined_lower or "user-initiated" in combined_lower:
+            branch = "user_initiated_set_notification"
+        elif "onstopjob" in combined_lower:
+            branch = "onStopJob"
+        elif "onstartjob" in combined_lower:
+            branch = "onStartJob"
+        else:
+            branch = "unknown_callback_branch"
+        details["callbackBranch"] = branch
+        details["jobFinishedMentioned"] = "jobfinished" in combined_lower
+    elif anr_type == "system_watchdog_swt":
+        blocked = [m.group(1).strip() for line in combined_lines for m in _WATCHDOG_BLOCKED_RE.finditer(line)]
+        details["blockedTargets"] = list(dict.fromkeys(blocked))[:6]
+
+    freezer_refs = [
+        ref for item in observations
+        if _FREEZER_SIGNAL_RE.search(str(item.get("rawLine") or ""))
+        and (ref := _ref(item))
+    ]
+    if freezer_refs or _FREEZER_SIGNAL_RE.search(anchor_line):
+        details["freezerCandidateObservationIds"] = list(dict.fromkeys(freezer_refs))[:10]
+        details["freezerSignalDetected"] = True
+    return details
+
+
 def build_incident_scenario(
     anr_type: str,
     anchor: dict[str, Any] | None,
@@ -225,7 +294,8 @@ def build_incident_scenario(
         package = match[1]
     if not refs:
         gaps.append("缺少可定位的 ANR 上报证据；当前模型只表示待验证机制，不代表事故已经完整还原。")
-    return {
+    type_details = _extract_non_input_details(anr_type or "unknown", anchor_line, observations)
+    scenario: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "anrType": anr_type or "unknown",
         "label": config["label"],
@@ -235,6 +305,9 @@ def build_incident_scenario(
         "evidenceGaps": list(dict.fromkeys(gaps)),
         **_FLAGS,
     }
+    if type_details:
+        scenario["typeDetails"] = type_details
+    return scenario
 
 
 def render_incident_sections(incident_scenario: dict[str, Any], input_anr: dict[str, Any] | None = None) -> list[str]:

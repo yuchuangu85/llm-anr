@@ -18,7 +18,7 @@
 - `[DEADLOCK_CYCLE / strong / critical]` 表示等锁环成立且环上节点均处于阻塞状态，可以作为高强度根因候选。
 - `[DEADLOCK_LIKELY]`、`[DEADLOCK_SELF]`、`[LOCK_OWNER_BLOCKED]`、`[LOCK_OWNER_SLEEPING]` 和 `[LOCK_CONTENTION_BLOCKED]` 必须结合完整线程状态说明，不能直接升级为确定根因。
 - Trace 中的 `▸ HINT[...]` 是程序化注解，不是原始 AOSP 日志；可以引用，但要标明其性质。
-- `NATIVE_POLL_BUT_BUSY` 表示主线程累计运行量较高，禁止简单判定主线程空闲；`NATIVE_POLL_IDLE_LIKELY` 只表示可能空闲，仍需结合其他来源。
+- `NATIVE_POLL_BUT_BUSY` 仅在具备**窗口级忙碌证据**（多份 Trace 快照 `schedstat` 增量显著、快照瞬间 Linux `state=R`，或经 AnrManager 窗口 CPU% / Looper 慢消息确认）时触发；单份快照的 `schedstat` 属于线程生命周期累计值，若无窗口旁证会标为 `NATIVE_POLL_AMBIGUOUS`，不得直接断定 ANR 窗口内主线程持续忙碌；`NATIVE_POLL_IDLE_LIKELY` 表示累计运行量极小、可能空闲，仍需结合其他来源。
 - `MAIN_BINDER_WAIT_REPLY`、`MAIN_SP_APPLY_WAIT`、`MAIN_IO_BLOCKED`、`MAIN_DB_BLOCKED`、`MAIN_NETWORK_BLOCKED`、`MAIN_GC_PAUSED` 和 `MAIN_RENDER_WAIT_FENCE` 命中时，应继续查对应服务端、锁持有者、I/O 或渲染证据。
 
 ## AnrManager 负载分析顺序
@@ -77,7 +77,7 @@ python3 scripts/reconstruct_anr.py <context-root|group-directory|anr_analysis.md
 
 可选导出逐行证据与相对时间：`python3 scripts/anr_to_ai.py <输入> --build-ess --delta-t-normalized`，分别生成组内的 `evidence.jsonl` 和 `time_normalized.json`。它们不执行墙上时钟与开机运行时钟（uptime/boottime）的跨时钟校准；重建文档会将不可比较时钟域分开。
 
-最终交付保留写入四槽位的 `anr_analysis.md`，并提供每个组已刷新的 `anr_reconstruction.md` 和 `anr_reconstruction.json` 路径；独立重建不能取代最终综合分析槽位，也不能只在聊天中给出重建结论。正式交付还须按下节 finalize，提供逐组 `acceptance.json` 路径、就绪状态与限制；草稿和失败组须单独标明。
+正式交付应按下节运行 finalize，并优先返回通过组的 `anr_report.html` 链接。保留四槽底稿 `anr_analysis.md`，随报告提供已刷新的 `anr_reconstruction.md`、`anr_reconstruction.json`、`acceptance.json` 路径及就绪状态和限制。独立重建不能取代最终综合分析槽位，草稿和失败组须单独标明。
 
 <a id="report-acceptance-and-finalization"></a>
 
@@ -105,7 +105,7 @@ python3 scripts/reconstruct_anr.py <context-root|group-directory|anr_analysis.md
 ```bash
 # 只读：校验已有内容，不重新提取、不刷新、不写回执或 index.json
 python3 -m anr_evidence --validate-report <context-root|group-directory|anr_analysis.md>
-# 显式写入：刷新重建、验收、写逐组 acceptance.json，更新索引就绪度
+# 显式写入：刷新重建、验收、写逐组回执，为通过组生成 anr_report.html
 python3 -m anr_evidence --finalize <context-root|group-directory|anr_analysis.md>
 # 可选：两个入口都接受同一份逐问题复核记录
 python3 -m anr_evidence --validate-report <context-root|group-directory|anr_analysis.md> --review-record <JSON>
@@ -115,6 +115,10 @@ python3 -m anr_evidence --finalize <context-root|group-directory|anr_analysis.md
 上下文根目录选择索引内所有组；组目录或分析文件只选择对应组，不把单组成功当成工作区全部通过。两个入口均输出机器可读 JSON，明确逐组状态、阻断项、复核项、限制及处理失败；任一所选组不可交付或处理失败时退出码非零。`ready`、`ready_with_limitations` 为可交付状态，后者必须随报告披露限制。批量允许部分组成功，但不能隐藏失败或把已有成功回执套用于其余组。
 
 finalize 不改写四个 AI 槽位，也不重新提取输入；它必须在同一内容快照上刷新并验证，写入前重新检查依赖内容，中途修改不能得到成功回执。证据摘要不匹配时应先按原流程重新提取和复核分析，不能靠 finalize 刷新绕过。只读验证也不能自动修补过期或缺失产物。
+
+`--finalize` 为每个通过组导出可离线打开的 `anr_report.html`，路径写入结果和索引的 `artifactPaths.reportHtml`。页面按原顺序呈现 `anr_analysis.md` 的全部内容，包括 Trace、EventLog、AnrManager、Meminfo（存在时）、四槽分析、综合结论、发生模型、模拟步骤和结构化 JSON 尾部。Logcat 章节可展开该组 `logcat.txt` 的每一行（不是过滤前的完整 bugreport）。独立过程重建单独呈现，附录可核对两份 Markdown 原文。页面不运行新分析，也不作为回执校验的输入。
+
+只读预检不生成 HTML；刷新后会先从索引撤下旧链接，而再次 `--finalize` 失败（`blocked` / `needs_review`）或导出失败时还会清理组目录内已有的常规旧 `anr_report.html`（不触碰符号链接），避免磁盘残留过期“已通过”页面。已填写四槽的工作区可以直接重新运行 finalize 更新 HTML，无需重新提取日志；HTML 写入失败会报告 `HTML_EXPORT_FAILED`，该组不算交付成功。
 
 ### 逐问题复核与证据边界
 

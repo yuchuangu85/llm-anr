@@ -1,0 +1,35 @@
+{
+  "id": "eval-real-no-focus-scapegoat",
+  "description": "Launcher no-focus ANR with huge cumulative schedstat (single S snapshot), 0ms degenerate CPU window, and noisy logcat; must classify as no_focus_window and NOT false-positive NATIVE_POLL_BUT_BUSY.",
+  "package": {
+    "package_id": "EVAL-REAL-NFW",
+    "sources": {
+      "event_log": {
+        "path": "events.log",
+        "content": "08-15 11:20:05.000  1674  2963 I am_anr  : [0,2450,com.android.launcher3,818457605,Input dispatching timed out (Application does not have a focused window).]\n08-15 11:20:00.000  1674  2963 I wm_focused_root_task: [0,0,12,0,finishRecentsAnimation]"
+      },
+      "trace": {
+        "path": "trace.txt",
+        "content": "08-15 11:20:05.120 ----- pid 2450 -----\nCmd line: com.android.launcher3\n\"main\" prio=5 tid=1 Native\n  | sysTid=2450 nice=-2\n  | state=S schedstat=( 3671000000000 50000000000 900000 ) utm=210000 stm=157100 core=3 HZ=100\n  native: #00 pc 00012345  /system/lib64/libc.so (__epoll_pwait+8)\n  at android.os.MessageQueue.nativePollOnce(Native method)\n  at android.os.Looper.loopOnce(Looper.java:174)"
+      },
+      "logcat": {
+        "path": "logcat.txt",
+        "content": "08-15 11:20:03.100  1674  1800 I ActivityManager: Executing service com.other.app/.NoiseService\n08-15 11:20:04.200  1674  1801 W Watchdog: heartbeat check ok\n08-15 11:20:05.200  1674  2963 I AnrManager: CPU usage from 0ms to 0ms ago:\n08-15 11:20:05.200  1674  2963 I AnrManager: 0% TOTAL: 0% user + 0% kernel\n08-15 11:20:05.210  1674  2963 I AnrManager: dumpAnrDebugInfo end: AnrDumpRecord{ Input dispatching timed out (Application does not have a focused window). ProcessRecord{2450:com.android.launcher3/u0a88} }"
+      }
+    }
+  },
+  "expected": {
+    "packageNameFilter": "com.android.launcher3",
+    "expectedAnrType": "no_focus_window",
+    "requiredHintIds": [
+      "ANR_REASON_CLASSIFIED",
+      "ANR_CPU_WINDOW_DEGENERATE",
+      "NATIVE_POLL_AMBIGUOUS"
+    ],
+    "forbiddenHintIds": [
+      "NATIVE_POLL_BUT_BUSY",
+      "DEADLOCK_CYCLE"
+    ],
+    "primaryRootCauseHintId": "ANR_REASON_CLASSIFIED"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "id": "eval-system-watchdog-coroutine",
+  "description": "System Watchdog (SWT) with main thread blocked inside Kotlin runBlocking.",
+  "package": {
+    "package_id": "EVAL-SWT-CORO",
+    "sources": {
+      "event_log": {
+        "path": "events.log",
+        "content": "08-20 17:15:30.000  1674  2963 I am_anr  : [0,1674,system_server,1,Blocked in monitor com.android.server.am.ActivityManagerService on foreground thread]"
+      },
+      "trace": {
+        "path": "trace.txt",
+        "content": "08-20 17:15:30.100 ----- pid 1674 -----\nCmd line: system_server\n\"main\" prio=5 tid=1 Waiting\n  | sysTid=1674 nice=-2\n  | state=S schedstat=( 20000000 10000000 30 ) utm=2 stm=1 core=2 HZ=100\n  at sun.misc.Unsafe.park(Native method)\n  at java.util.concurrent.locks.LockSupport.park(LockSupport.java:190)\n  at kotlinx.coroutines.BlockingCoroutine.joinBlocking(Builders.kt:85)\n  at kotlinx.coroutines.BuildersKt__BuildersKt.runBlocking(Builders.kt:59)\n  at com.android.server.demo.DemoManagerService.initSync(DemoManagerService.kt:120)"
+      },
+      "logcat": {
+        "path": "logcat.txt",
+        "content": "08-20 17:15:30.220  1674  2963 I AnrManager: CPU usage from 8000ms to 0ms ago:\n08-20 17:15:30.220  1674  2963 I AnrManager:   25% 1674/system_server: 15% user + 10% kernel\n08-20 17:15:30.220  1674  2963 I AnrManager: 45% TOTAL: 30% user + 15% kernel\n08-20 17:15:30.230  1674  2963 I AnrManager: dumpAnrDebugInfo end: AnrDumpRecord{ Blocked in monitor com.android.server.am.ActivityManagerService on foreground thread ProcessRecord{1674:system_server/1000} }"
+      }
+    }
+  },
+  "expected": {
+    "packageNameFilter": "system_server",
+    "expectedAnrType": "system_watchdog_swt",
+    "requiredHintIds": [
+      "MAIN_COROUTINE_RUN_BLOCKING",
+      "ANR_REASON_CLASSIFIED"
+    ],
+    "forbiddenHintIds": [
+      "NATIVE_POLL_IDLE_LIKELY",
+      "DEADLOCK_CYCLE"
+    ],
+    "primaryRootCauseHintId": "MAIN_COROUTINE_RUN_BLOCKING"
+  }
+}

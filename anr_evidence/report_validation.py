@@ -24,6 +24,19 @@ _REF_FIELDS = ("evidenceRefs", "supportingEventIds", "evidence", "supportingEvid
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _SLOT = re.compile(r"^\s*<!-- AI_ANALYSIS_SLOT:([\w-]+) -->\s*$")
 _PLACEHOLDER = re.compile(r"<[^<>\n]{1,160}>|(?:^|\s)(?:TODO|TBD)(?:\s|$)|待 AI 分析填写|_请用|_列出|_评估")
+_DEADLOCK_CLAIM_RE = re.compile(r"(?:主线程死锁|发生死锁|main\s+thread\s+deadlock)", re.IGNORECASE)
+_DEADLOCK_NEGATION_RE = re.compile(r"(?:无死锁|非死锁|未发生死锁|排除死锁|不存在死锁|not\s+a?\s*deadlock|no\s+deadlock)", re.IGNORECASE)
+_CPU_IDLE_CLAIM_RE = re.compile(r"(?:CPU[^，。\n]{0,12}\b0%|CPU\s*空闲|CPU\s*idle|cpu\s*load\s*is\s*0\b)", re.IGNORECASE)
+_CPU_DEGENERATE_ACK_RE = re.compile(r"(?:退化|0ms|为空|采样缺口|窗口无效|无有效采样|degenerate|missing|incomplete|empty\s+window)", re.IGNORECASE)
+_SYNC_BLOCKING_HINTS = frozenset({
+    "MAIN_BINDER_WAIT_REPLY",
+    "MAIN_SP_APPLY_WAIT",
+    "MAIN_DB_BLOCKED",
+    "MAIN_GC_PAUSED",
+    "MAIN_NETWORK_BLOCKED",
+    "MAIN_JUC_LOCK_WAIT",
+    "MAIN_COROUTINE_RUN_BLOCKING",
+})
 
 
 def content_digest(value: Any) -> str:
@@ -383,6 +396,106 @@ def _type_policy(value: Any, result: dict, anr_type: str | None, path="report"):
             _type_policy(child, result, anr_type, path + "." + key)
 
 
+def _check_semantic_consistency(payload: dict, result: dict, reconstruction: dict | None) -> None:
+    """Lightweight evidence-vs-claim consistency review checks (emits reviewItems, never root-cause truth)."""
+    if not isinstance(payload, dict) or not isinstance(reconstruction, dict):
+        return
+    observed_hints = {
+        h for h in [
+            *(reconstruction.get("sourceHintIds") or []),
+            *(reconstruction.get("rootCausePatternHints") or []),
+        ]
+        if isinstance(h, str)
+    }
+    primary_hint = payload.get("primaryRootCauseHintId") if isinstance(payload.get("primaryRootCauseHintId"), str) else None
+    supporting_hints = [
+        h for h in (payload.get("supportingHintIds") or [])
+        if isinstance(h, str)
+    ]
+    mentioned_hints = {h for h in [primary_hint, *supporting_hints] if h}
+    description = payload.get("primaryRootCauseDescription") if isinstance(payload.get("primaryRootCauseDescription"), str) else ""
+
+    candidate_texts: list[str] = [description]
+    for field in ("candidateConclusions", "candidateChains"):
+        items = payload.get(field)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    for key in ("summary", "title", "description", "hypothesis", "chainSummary"):
+                        val = item.get(key)
+                        if isinstance(val, str):
+                            candidate_texts.append(val)
+    combined_claim_text = "\n".join(t for t in candidate_texts if t)
+
+    # Rule 1: Idle nativePollOnce without any lock/deadlock evidence vs deadlock claim.
+    has_lock_or_deadlock_hint = any(
+        h.startswith("DEADLOCK_") or h.startswith("LOCK_") for h in observed_hints
+    )
+    if "NATIVE_POLL_IDLE_LIKELY" in observed_hints and not has_lock_or_deadlock_hint:
+        deadlock_claimed = primary_hint in {"DEADLOCK_CYCLE", "DEADLOCK_SELF", "LOCK_OWNER_BLOCKED"} or (
+            bool(_DEADLOCK_CLAIM_RE.search(description)) and not bool(_DEADLOCK_NEGATION_RE.search(description))
+        )
+        if deadlock_claimed:
+            _add(
+                result,
+                "reviewItems",
+                "SEMANTIC_IDLE_DEADLOCK_CONFLICT",
+                "提取证据指向主线程处于 nativePollOnce 空闲且无锁/死锁提示，但报告声称存在死锁，需人工复核。",
+                "primaryRootCauseDescription",
+            )
+
+    # Rule 2: Observed DEADLOCK_CYCLE left completely unaddressed.
+    if "DEADLOCK_CYCLE" in observed_hints:
+        mentions_deadlock = (
+            "DEADLOCK_CYCLE" in mentioned_hints
+            or "死锁" in combined_claim_text
+            or "deadlock" in combined_claim_text.lower()
+        )
+        if not mentions_deadlock:
+            _add(
+                result,
+                "reviewItems",
+                "SEMANTIC_UNADDRESSED_DEADLOCK_CYCLE",
+                "Trace 已检测到 DEADLOCK_CYCLE，但报告结论与候选链未提及或解释该死锁信号，需人工复核。",
+                "primaryRootCauseHintId",
+            )
+
+    # Rule 3: Degenerate 0ms CPU window cited as CPU idle without acknowledging sampling gap.
+    if "ANR_CPU_WINDOW_DEGENERATE" in observed_hints:
+        sources = payload.get("sourceAnalyses")
+        logcat_summary = ""
+        if isinstance(sources, dict) and isinstance(sources.get("logcat"), dict):
+            val = sources["logcat"].get("summary")
+            if isinstance(val, str):
+                logcat_summary = val
+        gaps_text = "\n".join(
+            g for g in (payload.get("evidenceGaps") or []) if isinstance(g, str)
+        )
+        cpu_context = f"{description}\n{logcat_summary}"
+        ack_context = f"{cpu_context}\n{gaps_text}"
+        if _CPU_IDLE_CLAIM_RE.search(cpu_context) and not _CPU_DEGENERATE_ACK_RE.search(ack_context):
+            _add(
+                result,
+                "reviewItems",
+                "SEMANTIC_DEGENERATE_CPU_WINDOW_UNNOTED",
+                "AnrManager CPU 采样窗口已退化（0ms），但报告直接将 CPU 描述为空闲/0% 且未说明采样缺口，需人工复核。",
+                "sourceAnalyses.logcat.summary",
+            )
+
+    # Rule 4: blockingThread.frame is nativePollOnce while primaryRootCauseHintId claims synchronous blocking.
+    blocking_thread = payload.get("blockingThread")
+    if isinstance(blocking_thread, dict):
+        frame = blocking_thread.get("frame")
+        if isinstance(frame, str) and "nativepollonce" in frame.lower() and primary_hint in _SYNC_BLOCKING_HINTS:
+            _add(
+                result,
+                "reviewItems",
+                "SEMANTIC_BLOCKING_FRAME_CONFLICT",
+                f"blockingThread.frame 为 nativePollOnce，但主提示为同步阻塞类型 {primary_hint}，需核对阻塞帧或说明历史阻塞恢复。",
+                "blockingThread.frame",
+            )
+
+
 def validate_workspace_content(text: str, reconstruction: dict, *, expected_group_id: str | None = None) -> dict:
     result = new_result("workspace", expected_group_id or (reconstruction.get("groupId") if isinstance(reconstruction, dict) else None))
     if not isinstance(text, str) or not isinstance(reconstruction, dict) or not reconstruction:
@@ -461,6 +574,7 @@ def validate_workspace_content(text: str, reconstruction: dict, *, expected_grou
     _list(payload.get("remediationSuggestions"), result, "remediationSuggestions", strings=True)
     _list(payload.get("evidenceGaps"), result, "evidenceGaps", strings=True)
     _common_payload(payload, result, events)
+    _check_semantic_consistency(payload, result, reconstruction)
     completeness = reconstruction.get("evidenceCompleteness", {})
     if not isinstance(completeness, dict) or type(completeness.get("complete", False)) is not bool:
         _add(result, "blockers", "INVALID_EVIDENCE_COMPLETENESS", "证据完整性须包含布尔状态。", "evidenceCompleteness")
@@ -471,6 +585,11 @@ def validate_workspace_content(text: str, reconstruction: dict, *, expected_grou
         else:
             _add(result, "blockers", "UNDISCLOSED_EVIDENCE_GAP", "原始证据缺失须在报告中披露。", "evidenceGaps")
     result["checks"].update({name: "fail" if result["blockers"] else "pass" for name in ("structure", "identityAndRefs", "conservativePolicy")})
+    result["checks"]["semanticConsistency"] = (
+        "needs_review"
+        if any(item.get("code", "").startswith("SEMANTIC_") for item in result["reviewItems"])
+        else "pass"
+    )
     return finish_result(result)
 
 
@@ -530,6 +649,7 @@ def validate_manager_report(report: dict, *, groups: list[dict], pending_probe: 
             _add(result, "blockers", "ANR_TYPE_MISMATCH", "Manager 报告类型与事故不符。", "anrType")
         effective = {**report, "anrType": reconstruction.get("anrType", report.get("anrType"))}
         _common_payload(effective, result, events)
+        _check_semantic_consistency(effective, result, reconstruction)
         if not any(report.get(field) for field in ("candidateChains", "candidateConclusions", "globalLimitations")):
             _add(result, "blockers", "EMPTY_REPORT", "报告须有候选结论或具体证据不足说明。", "report")
     for index, item in enumerate(report.get("remediationDrafts", []) if isinstance(report.get("remediationDrafts"), list) else []):
@@ -542,7 +662,15 @@ def validate_manager_report(report: dict, *, groups: list[dict], pending_probe: 
     if pending_probe:
         _add(result, "reviewItems", "UNRESOLVED_REPROBE", "存在未执行补探请求；撤回依赖断言或复核后再交付。", "reProbeRequest")
     result["stopReason"] = stop_reason
-    result["checks"] = {"structure": "fail" if result["blockers"] else "pass", "rootCauseTruth": "not_assessed"}
+    result["checks"] = {
+        "structure": "fail" if result["blockers"] else "pass",
+        "semanticConsistency": (
+            "needs_review"
+            if any(item.get("code", "").startswith("SEMANTIC_") for item in result["reviewItems"])
+            else "pass"
+        ),
+        "rootCauseTruth": "not_assessed",
+    }
     return finish_result(result)
 
 

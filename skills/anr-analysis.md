@@ -37,7 +37,7 @@ python3 scripts/reconstruct_anr.py <context-root|group-directory|anr_analysis.md
 python3 scripts/reconstruct_anr.py <context-root|group-directory|anr_analysis.md> --ai-report <JSON>
 ```
 
-上下文根目录处理其中各组，组目录或分析文件只处理该组；刷新不重新提取证据、不改写 AI 槽位。外部报告引用须回到原始证据核验，候选解释不能升级为观测事实。最终交付包含 `anr_analysis.md` 和各组已刷新的两个重建文件路径。详细约定见 [AI 分析指南](../docs/anr-ai-analysis-guide.md)。
+上下文根目录处理其中各组，组目录或分析文件只处理该组；刷新不重新提取证据、不改写 AI 槽位。外部报告引用须回到原始证据核验，候选解释不能升级为观测事实。正式收尾运行 `python3 -m anr_evidence --finalize <context-root|group-directory|anr_analysis.md>`，优先返回通过组的 `anr_report.html` 链接（`artifactPaths.reportHtml`），并提供四槽底稿、重建文件、验收回执及就绪状态。详细约定见 [AI 分析指南](../docs/anr-ai-analysis-guide.md)。
 
 ## 1. 锚定 ANR 类型和真实时间
 

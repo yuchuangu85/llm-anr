@@ -1,0 +1,196 @@
+"""Structured parsers for Android dumpsys (input/window/activity) and binder_logs.
+
+Extracts authoritative ANR diagnostic fields that complement logcat/EventLog/trace:
+- ``dumpsys input``: FocusedApplication, FocusedWindow, WaitQueue/OutboundQueue, TouchState
+- ``dumpsys window``: mCurrentFocus, mFocusedApp, BLASTSyncEngine / SyncGroup, SyncBarrier
+- ``dumpsys activity``: Historical Process Exit Reasons (ApplicationExitInfo), active
+  broadcast/service/provider state, and CachedAppOptimizer/Freezer state
+- ``binder_logs``: outgoing/incoming transactions mapping ``from pid:tid to pid:tid``
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+_FOCUSED_APP_RE = re.compile(r"FocusedApplication(?:\s*<[^>]*>)?\s*:\s*(?P<val>.+)", re.IGNORECASE)
+_FOCUSED_WIN_RE = re.compile(r"FocusedWindow(?:\s*<[^>]*>)?\s*:\s*(?P<val>.+)", re.IGNORECASE)
+_DISPATCH_ENABLED_RE = re.compile(r"DispatchEnabled\s*:\s*(?P<val>\S+)", re.IGNORECASE)
+_QUEUE_LEN_RE = re.compile(r"(?P<queue>WaitQueue|OutboundQueue)\s*:\s*length\s*=\s*(?P<len>\d+)", re.IGNORECASE)
+_CONNECTION_RE = re.compile(r"^\s*\d+:\s*channelName='(?P<channel>[^']+)'", re.IGNORECASE)
+
+_WM_CURRENT_FOCUS_RE = re.compile(r"\bmCurrentFocus\s*=\s*(?P<val>.+)")
+_WM_FOCUSED_APP_RE = re.compile(r"\bmFocusedApp\s*=\s*(?P<val>.+)")
+_WM_SYNC_GROUP_RE = re.compile(r"(?:BLASTSyncEngine|SyncGroup|mActiveSyncs).+", re.IGNORECASE)
+_SYNC_BARRIER_RE = re.compile(r"(?:SyncBarrier|postSyncBarrier|barrier\s*=\s*\d+|target=null\s+barrier=)", re.IGNORECASE)
+
+_EXIT_INFO_RE = re.compile(r"ApplicationExitInfo\b.*", re.IGNORECASE)
+_FROZEN_PROC_RE = re.compile(r"(?:isFrozen\s*=\s*true|Frozen:\s*true|CachedAppOptimizer.*froze\w*|frozen\s+binder)", re.IGNORECASE)
+
+_BINDER_TX_RE = re.compile(
+    r"(?P<kind>outgoing|incoming|pending)\s+transaction\s+(?P<tx_id>\d+):\s+\S+\s+from\s+(?P<from_pid>\d+):(?P<from_tid>\d+)\s+to\s+(?P<to_pid>\d+):(?P<to_tid>\d+)(?:\s+code\s+(?P<code>\S+))?",
+    re.IGNORECASE,
+)
+
+
+def parse_dumpsys_input(content: str) -> dict[str, Any]:
+    """Parse key InputDispatcher state from ``dumpsys input``."""
+    focused_apps: list[str] = []
+    focused_windows: list[str] = []
+    dispatch_enabled: str | None = None
+    non_empty_queues: list[dict[str, Any]] = []
+    current_channel: str | None = None
+
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        conn_match = _CONNECTION_RE.match(raw)
+        if conn_match:
+            current_channel = conn_match.group("channel")
+        app_match = _FOCUSED_APP_RE.search(line)
+        if app_match and len(focused_apps) < 6:
+            focused_apps.append(app_match.group("val").strip())
+        win_match = _FOCUSED_WIN_RE.search(line)
+        if win_match and len(focused_windows) < 6:
+            focused_windows.append(win_match.group("val").strip())
+        disp_match = _DISPATCH_ENABLED_RE.search(line)
+        if disp_match and dispatch_enabled is None:
+            dispatch_enabled = disp_match.group("val").strip()
+        queue_match = _QUEUE_LEN_RE.search(line)
+        if queue_match:
+            length = int(queue_match.group("len"))
+            if length > 0 and len(non_empty_queues) < 10:
+                non_empty_queues.append({
+                    "channel": current_channel,
+                    "queue": queue_match.group("queue"),
+                    "length": length,
+                    "rawLine": line,
+                })
+
+    return {
+        "focusedApplications": focused_apps,
+        "focusedWindows": focused_windows,
+        "dispatchEnabled": dispatch_enabled,
+        "nonEmptyQueues": non_empty_queues,
+    }
+
+
+def parse_dumpsys_window(content: str) -> dict[str, Any]:
+    """Parse window focus, BLAST sync state, and sync barrier hints from ``dumpsys window``."""
+    current_focus: list[str] = []
+    focused_apps: list[str] = []
+    sync_groups: list[str] = []
+    sync_barriers: list[str] = []
+
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        cf_match = _WM_CURRENT_FOCUS_RE.search(line)
+        if cf_match and len(current_focus) < 6:
+            current_focus.append(cf_match.group("val").strip())
+        fa_match = _WM_FOCUSED_APP_RE.search(line)
+        if fa_match and len(focused_apps) < 6:
+            focused_apps.append(fa_match.group("val").strip())
+        if _WM_SYNC_GROUP_RE.search(line) and len(sync_groups) < 8:
+            sync_groups.append(line)
+        if _SYNC_BARRIER_RE.search(line) and len(sync_barriers) < 8:
+            sync_barriers.append(line)
+
+    return {
+        "currentFocus": current_focus,
+        "focusedApps": focused_apps,
+        "syncGroups": sync_groups,
+        "syncBarriers": sync_barriers,
+    }
+
+
+def parse_dumpsys_activity(content: str, *, target_package: str | None = None) -> dict[str, Any]:
+    """Parse ApplicationExitInfo (ANR exits), active component hints, and Freezer state."""
+    anr_exits: list[str] = []
+    frozen_signals: list[str] = []
+    sync_barriers: list[str] = []
+
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        lower = line.lower()
+        if _EXIT_INFO_RE.search(line) and ("anr" in lower or (target_package and target_package.lower() in lower)):
+            if len(anr_exits) < 10:
+                anr_exits.append(line)
+        if _FROZEN_PROC_RE.search(line):
+            if not target_package or target_package.lower() in lower or "frozen" in lower:
+                if len(frozen_signals) < 10:
+                    frozen_signals.append(line)
+        if _SYNC_BARRIER_RE.search(line) and len(sync_barriers) < 6:
+            sync_barriers.append(line)
+
+    return {
+        "anrExitInfo": anr_exits,
+        "frozenSignals": frozen_signals,
+        "syncBarriers": sync_barriers,
+    }
+
+
+def parse_binder_logs(content: str, *, target_pid: str | int | None = None) -> dict[str, Any]:
+    """Parse ``/sys/kernel/debug/binder/transactions`` or ``state`` for active IPC edges."""
+    target_pid_str = str(target_pid) if target_pid is not None else None
+    all_txs: list[dict[str, Any]] = []
+    target_txs: list[dict[str, Any]] = []
+
+    for raw in content.splitlines():
+        match = _BINDER_TX_RE.search(raw)
+        if not match:
+            continue
+        tx = {
+            "kind": match.group("kind").lower(),
+            "transactionId": match.group("tx_id"),
+            "fromPid": match.group("from_pid"),
+            "fromTid": match.group("from_tid"),
+            "toPid": match.group("to_pid"),
+            "toTid": match.group("to_tid"),
+            "code": match.group("code"),
+            "rawLine": raw.strip(),
+        }
+        if len(all_txs) < 30:
+            all_txs.append(tx)
+        if target_pid_str and (tx["fromPid"] == target_pid_str or tx["toPid"] == target_pid_str):
+            if len(target_txs) < 15:
+                target_txs.append(tx)
+
+    return {
+        "totalParsedTransactions": len(all_txs),
+        "targetPid": target_pid_str,
+        "targetTransactions": target_txs,
+        "sampleTransactions": all_txs[:10],
+    }
+
+
+def build_dumpsys_summary(
+    sources: dict[str, Any],
+    *,
+    target_package: str | None = None,
+    target_pid: str | int | None = None,
+) -> dict[str, Any] | None:
+    """Build a compact diagnostic summary across available dumpsys and binder_logs sources."""
+    summary: dict[str, Any] = {}
+    if (sources.get("dumpsys_input") or {}).get("content"):
+        summary["input"] = parse_dumpsys_input(sources["dumpsys_input"]["content"])
+    if (sources.get("dumpsys_window") or {}).get("content"):
+        summary["window"] = parse_dumpsys_window(sources["dumpsys_window"]["content"])
+    if (sources.get("dumpsys_activity") or {}).get("content"):
+        summary["activity"] = parse_dumpsys_activity(sources["dumpsys_activity"]["content"], target_package=target_package)
+    if (sources.get("binder_logs") or {}).get("content"):
+        summary["binder"] = parse_binder_logs(sources["binder_logs"]["content"], target_pid=target_pid)
+    return summary or None
+
+
+__all__ = [
+    "build_dumpsys_summary",
+    "parse_binder_logs",
+    "parse_dumpsys_activity",
+    "parse_dumpsys_input",
+    "parse_dumpsys_window",
+]

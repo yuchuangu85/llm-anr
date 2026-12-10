@@ -16,6 +16,7 @@ from .report_validation import (
     CONSERVATIVE_FLAGS, DELIVERABLE_STATUSES, POLICY_VERSION,
     finish_result, issue, markdown_records, new_result, strict_json_loads, validate_workspace_content,
 )
+from .workspace_html import REPORT_HTML_NAME, render_workspace_html
 
 _ARTIFACTS = ("anr_analysis.md", "logcat.txt", "anr_reconstruction.md", "anr_reconstruction.json")
 _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
@@ -76,10 +77,20 @@ def _assert_snapshot(directory: Path, expected: dict[str, str]) -> None:
         raise ValueError("Workspace dependencies changed while finalizing.")
 
 
+def _read_snapshot_text(directory: Path, name: str, expected: dict[str, str]) -> str:
+    data = _read(directory / name)
+    if sha256(data).hexdigest() != expected[name]:
+        raise ValueError(f"{name} changed before HTML export.")
+    return data.decode("utf-8")
+
+
 def _atomic_json(path: Path, value: dict) -> None:
+    _atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+
+
+def _atomic_text(path: Path, data: str) -> None:
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"Cannot replace a symlink artifact: {path}")
-    data = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -266,7 +277,7 @@ def validate_workspace_reports(input_path: str | Path, *, review_records=None) -
 
 
 def finalize_workspace_reports(input_path: str | Path, *, review_records=None) -> dict:
-    """Refresh drafts then publish a content-bound per-group acceptance receipt."""
+    """Refresh and validate; publish a receipt and an HTML view for each accepted group."""
     from .reconstruction import refresh_reconstruction
 
     directories, index_path, index = _targets(input_path)
@@ -300,18 +311,35 @@ def finalize_workspace_reports(input_path: str | Path, *, review_records=None) -
         # Diagnostic failures may be saved too, but are never counted as deliverable.
         receipt = deepcopy(current)
         receipt["schemaVersion"] = "anr-report-acceptance-v1"
+        paths = {"acceptance": str(directory / "acceptance.json"), "analysis": str(directory / "anr_analysis.md"), "reconstruction": str(directory / "anr_reconstruction.md"), "reconstructionJson": str(directory / "anr_reconstruction.json")}
         if directory.is_dir() and not directory.is_symlink():
             _atomic_json(directory / "acceptance.json", receipt)
+            html_path = directory / REPORT_HTML_NAME
             if snapshot and current["status"] in DELIVERABLE_STATUSES:
                 try:
                     _assert_snapshot(directory, snapshot)
+                    analysis = _read_snapshot_text(directory, "anr_analysis.md", snapshot)
+                    logcat = _read_snapshot_text(directory, "logcat.txt", snapshot)
+                    reconstruction = _read_snapshot_text(directory, "anr_reconstruction.md", snapshot)
+                    try:
+                        _atomic_text(html_path, render_workspace_html(analysis, logcat, reconstruction, current))
+                    except (OSError, ValueError) as exc:
+                        _problem(current, "HTML_EXPORT_FAILED", str(exc), str(html_path))
+                    _assert_snapshot(directory, snapshot)
                 except (OSError, ValueError) as exc:
                     _problem(current, "WORKSPACE_CHANGED_DURING_FINALIZE", str(exc), str(directory))
+                if current["blockers"]:
                     finish_result(current)
+                    current["receiptStatus"] = "invalid"
+                    if html_path.exists() and not html_path.is_symlink():
+                        html_path.unlink(missing_ok=True)
                     _atomic_json(directory / "acceptance.json", {**deepcopy(current), "schemaVersion": "anr-report-acceptance-v1"})
                 else:
                     current["receiptStatus"] = "current"
-        outputs.append({"id": directory.name, "artifactPaths": {"acceptance": str(directory / "acceptance.json"), "analysis": str(directory / "anr_analysis.md"), "reconstruction": str(directory / "anr_reconstruction.md"), "reconstructionJson": str(directory / "anr_reconstruction.json")}, "deliveryReadiness": current})
+                    paths["reportHtml"] = str(html_path)
+            elif html_path.exists() and not html_path.is_symlink():
+                html_path.unlink(missing_ok=True)
+        outputs.append({"id": directory.name, "artifactPaths": paths, "deliveryReadiness": current})
     if index_path:
         latest = _json(index_path)
         by_id = {item["id"]: item for item in outputs}
@@ -319,6 +347,11 @@ def finalize_workspace_reports(input_path: str | Path, *, review_records=None) -
             if group.get("id") in by_id:
                 output = by_id[group["id"]]
                 group["deliveryReadiness"] = {key: deepcopy(output["deliveryReadiness"].get(key)) for key in ("status", "policyVersion", "analysisDigest", "evidenceRevision", "blockers", "reviewItems", "warnings")}
-                group.setdefault("artifactPaths", {})["acceptance"] = output["artifactPaths"]["acceptance"]
+                paths = group.setdefault("artifactPaths", {})
+                paths["acceptance"] = output["artifactPaths"]["acceptance"]
+                if "reportHtml" in output["artifactPaths"]:
+                    paths["reportHtml"] = output["artifactPaths"]["reportHtml"]
+                else:
+                    paths.pop("reportHtml", None)
         _atomic_json(index_path, latest)
     return _summary(outputs)

@@ -17,39 +17,109 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 import sys
 import tempfile
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from anr_evidence import AiContextOptions, build_ai_context
-from anr_evidence.extractor import load_package_from_archive, load_package_from_directory, load_package_from_fixture
+from anr_evidence import AiContextOptions, build_ai_context, validate_workspace_reports
+from anr_evidence.extractor import load_package_from_path
 
 UPLOAD_ROOT = Path(tempfile.gettempdir()) / "agent-anr-web-uploads"
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 
 
 def load_input(path: Path) -> dict:
-    if path.is_dir():
-        return load_package_from_directory(path)
-    suffixes = [suffix.lower() for suffix in path.suffixes]
-    is_archive = bool(suffixes) and (suffixes[-1] == ".zip" or any(suffix in {".tar", ".gz", ".tgz", ".bz2", ".xz"} for suffix in suffixes))
-    if is_archive:
-        return load_package_from_archive(path)
-    return load_package_from_fixture(path)
+    return load_package_from_path(path)
+
+
+def _load_workspace_view(workspace_dir: Path) -> dict | None:
+    index_path = workspace_dir / "index.json"
+    if not (workspace_dir.is_dir() and index_path.is_file()):
+        return None
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    validation = validate_workspace_reports(workspace_dir)
+    readiness_by_id = {g["id"]: g["deliveryReadiness"] for g in validation.get("groups", [])}
+    groups = []
+    for g in index.get("groups", []):
+        gid = g["id"]
+        gdir = workspace_dir / gid
+        recon_path = gdir / "anr_reconstruction.md"
+        html_path = gdir / "anr_report.html"
+        groups.append({
+            "id": gid,
+            "anchor": g.get("anchor"),
+            "strategy": g.get("strategy"),
+            "relatedGroups": g.get("relatedGroups", []),
+            "readiness": readiness_by_id.get(gid, g.get("deliveryReadiness") or {}),
+            "reconstruction": recon_path.read_text(encoding="utf-8", errors="replace") if recon_path.is_file() else "",
+            "hasReportHtml": html_path.is_file() and not html_path.is_symlink(),
+        })
+    return {
+        "workspaceDir": str(workspace_dir.resolve()),
+        "packageId": index.get("packageId", workspace_dir.name),
+        "deliverable": validation.get("deliverable", False),
+        "finalized": validation.get("finalized", False),
+        "groups": groups,
+    }
+
+
+def _safe_workspace_artifact(workspace_raw: str, group_id: str, filename: str) -> Path | None:
+    if filename not in {"anr_report.html", "anr_reconstruction.md", "anr_analysis.md", "acceptance.json"}:
+        return None
+    if "/" in group_id or "\\" in group_id or group_id in {"", ".", ".."}:
+        return None
+    ws_root = Path(workspace_raw).resolve()
+    if not (ws_root / "index.json").is_file():
+        return None
+    raw_group_dir = ws_root / group_id
+    raw_candidate = raw_group_dir / filename
+    if raw_group_dir.is_symlink() or raw_candidate.is_symlink():
+        return None
+    candidate = raw_candidate.resolve()
+    try:
+        candidate.relative_to(ws_root)
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
 
 
 class AnrWebHandler(BaseHTTPRequestHandler):
-    server_version = "ANRWeb/0.2"
+    server_version = "ANRWeb/0.3"
 
     def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path == "/artifact":
+            params = parse_qs(parsed.query)
+            artifact = _safe_workspace_artifact(
+                (params.get("workspace") or [""])[0],
+                (params.get("group") or [""])[0],
+                (params.get("file") or [""])[0],
+            )
+            if artifact is None:
+                self._send_html(render_page(error="Artifact not found or access denied."), status=HTTPStatus.NOT_FOUND)
+                return
+            content_type = "text/html; charset=utf-8" if artifact.suffix == ".html" else "text/plain; charset=utf-8"
+            raw = artifact.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         self._send_html(render_page())
 
     def do_POST(self) -> None:  # noqa: N802
         try:
             form = self._read_form()
             input_path = self._resolve_input_path(form)
+            workspace = _load_workspace_view(input_path)
+            if workspace is not None:
+                self._send_html(render_page(workspace=workspace, input_path=input_path))
+                return
             package = load_input(input_path)
             result = build_ai_context(
                 package,
@@ -106,8 +176,44 @@ class AnrWebHandler(BaseHTTPRequestHandler):
         print(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}")
 
 
-def render_page(*, result=None, input_path: Path | None = None, error: str | None = None) -> str:
-    result_html = render_result(result, input_path)
+def render_workspace_view(workspace: dict) -> str:
+    ws_dir = workspace["workspaceDir"]
+    cards = []
+    for g in workspace["groups"]:
+        gid = g["id"]
+        status = (g.get("readiness") or {}).get("status", "unknown")
+        badge_cls = "ok" if status in {"ready", "ready_with_limitations"} else "warn"
+        links = []
+        if g.get("hasReportHtml"):
+            q = urlencode({"workspace": ws_dir, "group": gid, "file": "anr_report.html"})
+            links.append(f'<a class="button" href="/artifact?{q}" target="_blank">打开正式 HTML 报告</a>')
+        q_acc = urlencode({"workspace": ws_dir, "group": gid, "file": "acceptance.json"})
+        links.append(f'<a class="button secondary" href="/artifact?{q_acc}" target="_blank">acceptance.json</a>')
+        cards.append(f"""
+          <article class="group-card">
+            <div class="group-title">
+              <div><strong>{html.escape(gid)}</strong><br><span class="muted">type={html.escape(str((g.get("strategy") or {}).get("anrType", "unknown")))}</span></div>
+              <span class="badge {badge_cls}">readiness={html.escape(str(status))}</span>
+            </div>
+            <div class="card-body">
+              <div class="btn-row">{"".join(links)}</div>
+              <details class="source" open style="margin-top:12px"><summary>独立过程重建（anr_reconstruction.md）</summary><pre>{html.escape(g.get("reconstruction") or "暂无重建文件")}</pre></details>
+            </div>
+          </article>
+        """)
+    return f"""
+      <section class="card">
+        <div class="card-head"><h2>工作区验收与报告视图 · {html.escape(str(workspace.get("packageId")))}</h2></div>
+        <div class="card-body">
+          <p class="muted">deliverable={html.escape(str(workspace.get("deliverable")))} · finalized={html.escape(str(workspace.get("finalized")))}</p>
+          {"".join(cards)}
+        </div>
+      </section>
+    """
+
+
+def render_page(*, result=None, workspace: dict | None = None, input_path: Path | None = None, error: str | None = None) -> str:
+    result_html = render_workspace_view(workspace) if workspace is not None else render_result(result, input_path)
     error_html = render_error(error)
     return f"""<!doctype html>
 <html lang="zh-CN">

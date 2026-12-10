@@ -40,7 +40,12 @@ def main() -> int:
         return 0 if aggregate.pass_rate == 1.0 else 1
 
     print(f"Eval corpus: {args.eval_dir}")
-    print(f"Cases: {aggregate.total}  passed={aggregate.passed}  failed={aggregate.failed}  pass_rate={aggregate.pass_rate}")
+    type_acc_str = (
+        f"  anr_type_accuracy={aggregate.anr_type_accuracy}"
+        if aggregate.anr_type_accuracy is not None
+        else ""
+    )
+    print(f"Cases: {aggregate.total}  passed={aggregate.passed}  failed={aggregate.failed}  pass_rate={aggregate.pass_rate}{type_acc_str}")
     print()
     print("Per-case results:")
     for case in aggregate.cases:

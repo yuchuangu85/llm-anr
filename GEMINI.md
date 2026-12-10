@@ -60,7 +60,7 @@ python3 scripts/reconstruct_anr.py <context-root|group-directory|anr_analysis.md
 ```bash
 # 只读预检，不刷新、不写回执或索引
 python3 -m anr_evidence --validate-report <context-root|group-directory|anr_analysis.md>
-# 显式刷新 + 验收 + 写入每组 acceptance.json 与索引就绪度
+# 显式刷新、验收、写入逐组回执，为通过组生成 anr_report.html
 python3 -m anr_evidence --finalize <context-root|group-directory|anr_analysis.md>
 # 两个命令均可追加 --review-record <JSON>
 ```
@@ -77,14 +77,14 @@ python3 -m anr_evidence --finalize <context-root|group-directory|anr_analysis.md
 
 ### 第 3 步：输出分析报告
 
-输出结构化 Markdown 报告，涵盖：
+四槽底稿按结构化 Markdown 编写，正式报告以 HTML 交付，涵盖：
 1. 来自堆栈转储、EventLog、AnrManager 和 logcat 的关键事件时间线
 2. 直接阻塞点及其支撑证据
 3. 按置信度排序的候选根因链
 4. 证据质量评估（缺口、矛盾）
 5. 修复建议
 
-最终交付时，除 `anr_analysis.md` 外，还须提供各分组刷新后的 `anr_reconstruction.md`、`anr_reconstruction.json`、正式 finalize 生成的 `acceptance.json` 路径及就绪状态；未通过组单独列出，草稿不得冒充正式交付。
+最终交付时，**优先返回每个通过组的 HTML 报告链接**（`--finalize` 输出的 `artifactPaths.reportHtml`，文件名 `anr_report.html`）。HTML 内嵌完整的 `anr_analysis.md`、筛选后的 `logcat.txt` 和 `anr_reconstruction.md`，可以离线核对日志、分析、结论和复现模型。Markdown 仍是四槽证据底稿，不得以 HTML 替换。随报告提供刷新的 `anr_reconstruction.md`、`anr_reconstruction.json`、`acceptance.json` 路径和就绪状态。未通过组单独列出，不提供正式 HTML 链接。
 
 所有 ANR 类型（含 broadcast/service/provider/job/watchdog/unknown）的最终综合槽位和报告都必须包含 `## ANR 发生模型`、`## 模拟操作步骤`，有候选内容或具体缺口及补证计划，不得因非 input 写不适用或一律留空。仅 `## 超时输入事件` 是 input 专项：说明 reason 事件类型、action/keyCode、eventId/native seq、目标窗口/连接及证据，区分 reason 事件与真正最早到期条目；无焦点是等待投递，不是已发布未 ACK。非 input 该节可写不适用、`inputEventAssessments=[]`，unknown 列分类/触发点缺口，不猜成 input。
 
