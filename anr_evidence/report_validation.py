@@ -28,6 +28,15 @@ _DEADLOCK_CLAIM_RE = re.compile(r"(?:主线程死锁|发生死锁|main\s+thread\
 _DEADLOCK_NEGATION_RE = re.compile(r"(?:无死锁|非死锁|未发生死锁|排除死锁|不存在死锁|not\s+a?\s*deadlock|no\s+deadlock)", re.IGNORECASE)
 _CPU_IDLE_CLAIM_RE = re.compile(r"(?:CPU[^，。\n]{0,12}\b0%|CPU\s*空闲|CPU\s*idle|cpu\s*load\s*is\s*0\b)", re.IGNORECASE)
 _CPU_DEGENERATE_ACK_RE = re.compile(r"(?:退化|0ms|为空|采样缺口|窗口无效|无有效采样|degenerate|missing|incomplete|empty\s+window)", re.IGNORECASE)
+_ACK_OR_BCAST_CLAIM_RE = re.compile(r"(?:已发布事件未\s*ACK|ACK\s*超时|broadcast\s+timeout|广播超时)", re.IGNORECASE)
+_ACK_OR_BCAST_NEGATION_RE = re.compile(r"(?:非\s*ACK|不是\s*ACK|不是已发布|非已发布|非广播|不是广播|not\s+(?:an?\s+)?(?:ack|broadcast))", re.IGNORECASE)
+_INPUT_OR_NFW_CLAIM_RE = re.compile(r"(?:无焦点窗口|no\s+focus(?:ed)?\s+window|输入分发超时|input\s+dispatching\s+timed?\s*out)", re.IGNORECASE)
+_INPUT_OR_NFW_NEGATION_RE = re.compile(r"(?:非输入|不是输入|非无焦点|不是无焦点|not\s+(?:an?\s+)?(?:input|no[- ]focus))", re.IGNORECASE)
+_KERNEL_DELTA_CLAIM_RE = re.compile(
+    r"(?:(?:dmesg|kernel|内核日志)[^，。\n]{0,20}(?:ΔT\s*=|ANR\s*(?:前|后)\s*\d+(?:\.\d+)?\s*(?:s|秒|ms)))",
+    re.IGNORECASE,
+)
+_CLOCK_CALIBRATION_ACK_RE = re.compile(r"(?:校准|时钟域|wall[- ]?clock|boottime|calibrat|clock\s+domain|不可跨域)", re.IGNORECASE)
 _SYNC_BLOCKING_HINTS = frozenset({
     "MAIN_BINDER_WAIT_REPLY",
     "MAIN_SP_APPLY_WAIT",
@@ -493,6 +502,54 @@ def _check_semantic_consistency(payload: dict, result: dict, reconstruction: dic
                 "SEMANTIC_BLOCKING_FRAME_CONFLICT",
                 f"blockingThread.frame 为 nativePollOnce，但主提示为同步阻塞类型 {primary_hint}，需核对阻塞帧或说明历史阻塞恢复。",
                 "blockingThread.frame",
+            )
+
+    # Rule 5: anrType contradicts primaryRootCauseDescription mechanism without negation.
+    anr_type = payload.get("anrType") or reconstruction.get("anrType")
+    if anr_type == "no_focus_window":
+        if _ACK_OR_BCAST_CLAIM_RE.search(description) and not _ACK_OR_BCAST_NEGATION_RE.search(description):
+            _add(
+                result,
+                "reviewItems",
+                "SEMANTIC_ANR_TYPE_PROSE_CONFLICT",
+                "当前组类型为 no_focus_window（无焦点等待投递），但主结论正文按 ACK 超时或广播超时描述，需人工复核。",
+                "primaryRootCauseDescription",
+            )
+    elif anr_type in {
+        "broadcast_timeout",
+        "service_timeout",
+        "content_provider_timeout",
+        "job_scheduler_timeout",
+        "system_watchdog_swt",
+    }:
+        if _INPUT_OR_NFW_CLAIM_RE.search(description) and not _INPUT_OR_NFW_NEGATION_RE.search(description):
+            _add(
+                result,
+                "reviewItems",
+                "SEMANTIC_ANR_TYPE_PROSE_CONFLICT",
+                f"当前组类型为 {anr_type}，但主结论正文按输入分发超时/无焦点窗口描述，需人工复核。",
+                "primaryRootCauseDescription",
+            )
+
+    # Rule 6: Uncalibrated monotonic/unknown kernel_log event cited with cross-domain ΔT without noting calibration.
+    recon_events = [ev for ev in (reconstruction.get("events") or []) if isinstance(ev, dict)]
+    has_uncalibrated_kernel = any(
+        ev.get("sourceKind") == "kernel_log"
+        and ev.get("deltaTSeconds") is None
+        and ev.get("clockDomain") != "wall_clock"
+        for ev in recon_events
+    )
+    if has_uncalibrated_kernel:
+        gaps_text = "\n".join(g for g in (payload.get("evidenceGaps") or []) if isinstance(g, str))
+        if _KERNEL_DELTA_CLAIM_RE.search(combined_claim_text) and not _CLOCK_CALIBRATION_ACK_RE.search(
+            f"{combined_claim_text}\n{gaps_text}"
+        ):
+            _add(
+                result,
+                "reviewItems",
+                "SEMANTIC_UNCALIBRATED_CLOCK_DELTA",
+                "kernel_log/dmesg 存在未校准时钟域（deltaTSeconds=null），但报告直接给出相对 ANR 的 ΔT 且未说明时钟校准依据，需人工复核。",
+                "primaryRootCauseDescription",
             )
 
 

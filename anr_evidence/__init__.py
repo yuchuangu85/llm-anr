@@ -19,6 +19,8 @@ from .anr_strategy import ANR_TYPE_STRATEGIES, AnrTypeStrategy, infer_anr_type, 
 from .anrmanager_parser import classify_anr_reason, parse_anrmanager_block
 from .dumpsys_parser import (
     build_dumpsys_summary,
+    correlate_binder_transactions,
+    extract_dumpsys_observation_lines,
     parse_binder_logs,
     parse_dumpsys_activity,
     parse_dumpsys_input,
@@ -148,6 +150,8 @@ __all__ = [
     "classify_anr_reason",
     # dumpsys & binder_logs
     "build_dumpsys_summary",
+    "correlate_binder_transactions",
+    "extract_dumpsys_observation_lines",
     "parse_dumpsys_input",
     "parse_dumpsys_window",
     "parse_dumpsys_activity",

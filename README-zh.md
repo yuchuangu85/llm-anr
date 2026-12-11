@@ -28,7 +28,8 @@
 - **EventLog**：以 `am_anr` 为锚点的 ANR 前窗口、AM/WM/Input/进程/内存标签保留、ΔT 解读，以及“只对锚点做包名过滤、不误删系统上下文行”的过滤策略。
 - **Logcat / AnrManager**：完整提取 AnrManager 转储流程，包括 `startAnrDump`、堆栈转储、`ANR in`、原因（Reason）、负载（Load）、PSI、CPU 统计窗口、`TOTAL`、CPU 占用最高的进程、DropBox、转储完成等关键行。
 - **Meminfo**：作为 AnrManager 后置跟进证据，按 ANR 锚点选择最近快照，关联目标包和高负载进程的 PSS/RSS。
-- **内核日志**：作为基线上下文保留调度器、Binder、任务挂起、低内存、OOM/LMK、压力等信号。
+- **内核日志**：作为基线上下文保留调度器、Binder、任务挂起、低内存、OOM/LMK、压力等信号，并在可校准时关联单调时钟。
+- **Dumpsys / Binder 快照（可选）**：自动识别并解析 `dumpsys_input`（焦点应用/窗口、`WaitQueue`/`OutboundQueue`）、`dumpsys_window`（`mCurrentFocus`、`BLASTSyncEngine`、`SyncBarrier`）、`dumpsys_activity`（`ApplicationExitInfo`、`Freezer` 冻结态）与 `binder_logs`（活跃跨进程事务），支持将客户端 `MAIN_BINDER_WAIT_REPLY` 与对端进程线程栈自动串联（`BINDER_PEER_CORRELATED`），并将关键快照行以 `timeBasis="dumpsys_snapshot"` 纳入 `anr_reconstruction.json` 供引用核验。
 - **上下文控制**：过滤后的 logcat 单独写入每个 ANR 目录的 `logcat.txt`，不再全部内联进主分析文件，降低上下文膨胀，同时保留可审计证据。
 
 ### 分类与候选根因提示
@@ -176,7 +177,7 @@ python3 -m anr_evidence --finalize <context-root|group-directory|anr_analysis.md
 
 两个入口输出机器可读 JSON，明确逐组状态与问题；任一所选组不可交付或处理失败时退出码非零。`ready` 与 `ready_with_limitations` 均可交付，但受限组须披露限制；批量部分成功不能掩盖待复核、阻断或失败组。finalize 不改写四槽，也不重新提取证据。
 
-`--review-record <JSON>` 向验证器或 finalizer 传入逐问题复核记录，绑定 `reviewer`、`scope`、`evidenceRevision`、`analysisDigest`；只能处理相应复核项，不能覆盖硬错误或接受模型自报通过。缺 Trace、根因未知不自动阻断：须明确缺口、补证计划并降低相关断言，才可能 `ready_with_limitations`。坏引用、过期证据仍支撑当前结论、产物不一致均硬阻断。
+`--review-record <JSON>` 向验证器或 finalizer 传入逐问题复核记录，绑定 `reviewer`、`scope`、`evidenceRevision`、`analysisDigest`；只能处理相应复核项（包括轻量语义一致性复核码 `SEMANTIC_*`），不能覆盖硬错误或接受模型自报通过。缺 Trace、根因未知不自动阻断：须明确缺口、补证计划并降低相关断言，才可能 `ready_with_limitations`。坏引用、过期证据仍支撑当前结论、产物不一致均硬阻断。
 
 每组回执绑定当前证据、分析与依赖产物内容；任一被编辑后旧回执失效，须重新验收。仅排版变化也需重验，但不因此直接判定解释过期。`index.json` 只聚合就绪度与路径，不裁定根因真值。正式交付提供匹配当前内容的回执，而不是只看文件是否存在；不增加第五槽位或额外 Markdown。
 
@@ -359,7 +360,12 @@ validation = validate_workspace_reports("anr_ai_context", review_records=None)
 acceptance = finalize_workspace_reports("anr_ai_context", review_records=None)
 ```
 
-多智能体 AI 分析入口（需要配置提供方/API 密钥）：
+多智能体 AI 分析入口（需要配置提供方/API 密钥；支持 CLI 一键运行、真重探、四槽回填与 `--finalize-after`）：
+
+```bash
+python3 -m anr_evidence --run-ai-agent tests/fixtures/nfw_01.json \
+  --provider anthropic --model claude-sonnet-4-20250514 --out-dir ./anr_ai_context --finalize-after
+```
 
 ```python
 from anr_evidence import (

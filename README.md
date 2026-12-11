@@ -28,7 +28,8 @@
 - **EventLog**：以 `am_anr` 为锚点的 ANR 前窗口、AM/WM/Input/进程/内存标签保留、ΔT 解读，以及按包名发现锚点而不误删系统上下文行的过滤策略。
 - **Logcat / AnrManager**：完整提取 AnrManager 转储流程，包括 `startAnrDump`、堆栈转储、`ANR in`、原因、负载、PSI、CPU 统计窗口、`TOTAL`、CPU 占用最高的进程、DropBox 和转储完成行。
 - **Meminfo**：AnrManager 之后的可选跟进证据；关联目标包和高负载进程中最接近 ANR 锚点的 PSS/RSS 快照。
-- **内核日志**：作为基线上下文保留调度器、Binder、任务挂起、低内存、OOM/LMK 和压力信号。
+- **内核日志**：作为基线上下文保留调度器、Binder、任务挂起、低内存、OOM/LMK 和压力信号，并在可校准时关联单调时钟。
+- **Dumpsys / Binder 快照（可选）**：自动识别并解析 `dumpsys_input`、`dumpsys_window`、`dumpsys_activity` 与 `binder_logs`，支持将客户端 `MAIN_BINDER_WAIT_REPLY` 与对端进程线程栈自动串联（`BINDER_PEER_CORRELATED`），并将关键快照行以 `timeBasis="dumpsys_snapshot"` 纳入 `anr_reconstruction.json` 供引用核验。
 - **上下文控制**：过滤后的 logcat 单独写入每个 ANR 的 `logcat.txt`，不内联进主分析文件，在减少提示词膨胀的同时保留可审阅证据。
 
 ### 分类与候选根因提示
@@ -361,7 +362,12 @@ validation = validate_workspace_reports("anr_ai_context", review_records=None)
 acceptance = finalize_workspace_reports("anr_ai_context", review_records=None)
 ```
 
-多智能体 AI 分析入口（需要配置提供方/API 密钥）：
+多智能体 AI 分析入口（需要配置提供方/API 密钥；支持 CLI 一键运行、真重探、四槽回填与 `--finalize-after`）：
+
+```bash
+python3 -m anr_evidence --run-ai-agent tests/fixtures/nfw_01.json \
+  --provider anthropic --model claude-sonnet-4-20250514 --out-dir ./anr_ai_context --finalize-after
+```
 
 ```python
 from anr_evidence import (

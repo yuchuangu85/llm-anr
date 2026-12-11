@@ -129,6 +129,13 @@ finalize 不改写四个 AI 槽位，也不重新提取输入；它必须在同�
 - 旧证据上的分析若仍被当作当前结论支撑，或重建与分析、证据版本、依赖产物不一致，均硬阻断。复核记录不能覆盖硬错误；须修正引用、复核或收敛断言，并重新刷新验收。
 - 缺 Trace、来源为空或根因未知不自动阻断。对应来源槽位仍须写明“本来源无有效结论”、具体缺口及补证计划，最终槽位与 JSON 同步保留限制并降级相关断言，才可能 `ready_with_limitations`，不能伪造线程、持续时长或根因来换取通过。
 - 未决补探须说明缺什么、已尝试什么、为何停止及下一步采集核验；不能将未执行检查当成功，也不要求无限补探。结构化模型/模拟步骤仍遵守下文的所有类型契约。
+- 轻量语义一致性复核（`checks.semanticConsistency`）只发出 `needs_review` 复核项、不裁定根因真值，可通过绑定当前 `evidenceRevision` 与 `analysisDigest` 的外部 `--review-record` 复核解除：
+  - `SEMANTIC_IDLE_DEADLOCK_CONFLICT`：证据指向 `NATIVE_POLL_IDLE_LIKELY` 且无锁/死锁提示，但主结论仍正面声称主线程死锁；
+  - `SEMANTIC_UNADDRESSED_DEADLOCK_CYCLE`：已检测到 `DEADLOCK_CYCLE`，但结论与候选链完全未提及或解释；
+  - `SEMANTIC_DEGENERATE_CPU_WINDOW_UNNOTED`：AnrManager CPU 采样窗口已退化（`0ms`），但报告直接描述 CPU 空闲/0% 且未披露采样缺口；
+  - `SEMANTIC_BLOCKING_FRAME_CONFLICT`：`blockingThread.frame` 为 `nativePollOnce`，但 `primaryRootCauseHintId` 指向同步阻塞类型；
+  - `SEMANTIC_ANR_TYPE_PROSE_CONFLICT`：`anrType` 与 `primaryRootCauseDescription` 正面论述的机制互相冲突（如 `no_focus_window` 写成 ACK/广播超时，或非 input 类型写成输入/无焦点超时）；
+  - `SEMANTIC_UNCALIBRATED_CLOCK_DELTA`：`kernel_log`/dmesg 存在未校准时钟域（`deltaTSeconds=null`），但报告直接给出相对 ANR 的 ΔT 且未说明时钟校准依据。
 
 ### 回执与公开 API
 
@@ -203,6 +210,17 @@ acceptance = finalize_workspace_reports("anr_ai_context", review_records=None)
 `supportingEventIds` 只填当前组重建中真实存在的 `eventId`，不是输入日志中的 `eventId`；`evidenceRefs` 使用当前组唯一精确匹配的完整 `rawLine`。没有可用引用时留空并写明缺口。引用存在不证明事件评估、机制、步骤或因果成立；AI 声称的身份、时长和引用均不能凭报告本身成为 `observed`。
 
 多智能体 manager 保持 JSON-only，用这三个数组表达候选内容。以上是模板/提示约束，不是响应合规保证；manager 的 raw `integrated_report` 须经 `validate_manager_report` 实际校验，不能因 prompt 要求了保守标志就声称运行时已强制执行。运行时接入情况与原始证据、实际输出仍须分别核验。
+
+通过 CLI 可一键执行多智能体分析并写回标准四槽（不绕过显式验收）：
+
+```bash
+python3 -m anr_evidence --run-ai-agent <bugreport_dir_or_archive_or_fixture> \
+  --provider anthropic --model claude-sonnet-4-20250514 [--package <pkg>] [--out-dir <dir>] [--finalize-after]
+```
+
+多智能体会按组自动加载适用专项技能（`skills/`）、必要时回溯原始 `package["sources"]` 执行真重探，并通过 `write_agent_result_to_workspace` 将合法 hint、线程信息、逐来源摘要与已核验引用按组隔离写回 `anr_analysis.md` 并刷新重建；追加 `--finalize-after` 才会触发显式 `--finalize` 验收与 HTML 导出。
+
+可选快照来源 `dumpsys_input`、`dumpsys_window`、`dumpsys_activity` 与 `binder_logs`（含自动拆分的 AOSP 单体 `bugreport-*.txt` 对应段落）会同步提取为 `dumpsysSummary`、执行跨进程 Binder 自动串联（`BINDER_PEER_CORRELATED`），并以 `certainty="observed"`、`timeBasis="dumpsys_snapshot"`、`clockDomain="unknown"` 写入 `anr_reconstruction.json` 的 `events`，供 AI 在 `supportingEventIds` / `keyEvidence` 中直接引用核验。
 
 ### 实际 runtime 路径与候选边界
 

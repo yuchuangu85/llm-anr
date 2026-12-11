@@ -23,6 +23,8 @@ SCHEMA_VERSION = "anr-reconstruction-v1"
 SOURCE_KEYS = (
     ("trace", "trace"), ("eventLog", "event_log"), ("logcat", "logcat"),
     ("anrManager", "logcat"), ("kernelLog", "kernel_log"), ("meminfo", "meminfo"),
+    ("dumpsysInput", "dumpsys_input"), ("dumpsysWindow", "dumpsys_window"),
+    ("dumpsysActivity", "dumpsys_activity"), ("binderLogs", "binder_logs"),
 )
 _COMMON_GAPS = (
     "日志窗口及关键词过滤之外的事件无法恢复；来源非空不代表过程完整。",
@@ -51,6 +53,13 @@ _EVENT_RULES = (
     ("recents_finish", r"finishRecentsAnimation|finishRunningRecentsAnimation|cleanUpRecentsAnimation", "记录 Recents finish/cleanup 调用"),
     ("recents_start", r"startRecentsAnimation|onAnimationStart|onTasksAppeared", "记录 Recents 启动或回调"),
     ("input_ack_timeout", r"has not finished processing|connection.*not responding|waitQueueLength", "记录已分发输入等待完成的信号"),
+    ("dumpsys_wait_queue", r"(?:WaitQueue|OutboundQueue)\s*:\s*length\s*=\s*[1-9]\d*", "dumpsys input 快照显示输入队列非空"),
+    ("dumpsys_focus_none", r"FocusedWindow[^:\n]*:\s*(?:<none>|null)\b|\bmCurrentFocus\s*=\s*null\b|displayId\s*=\s*\d+.*name\s*=\s*'<none>'", "dumpsys 快照显示无焦点窗口"),
+    ("dumpsys_sync_barrier", r"SyncBarrier|postSyncBarrier|target=null\s+barrier=", "记录 SyncBarrier 信号"),
+    ("dumpsys_blast_sync", r"BLASTSyncEngine|SyncGroup|mActiveSyncs", "dumpsys window 记录 BLASTSyncGroup 同步状态"),
+    ("dumpsys_exit_info", r"\bApplicationExitInfo\b", "dumpsys activity 记录 ApplicationExitInfo 退出信息"),
+    ("dumpsys_frozen", r"isFrozen\s*=\s*true|Frozen:\s*true|frozen\s+binder", "记录进程冻结态信号"),
+    ("binder_transaction", r"(?:outgoing|incoming|pending)\s+transaction\s+\d+:\s+\S+\s+from\s+\d+:\d+\s+to\s+\d+:\d+", "binder_logs 快照记录活跃跨进程 Binder 事务"),
     ("no_focus_signal", r"does not have a focused window|no focused window|no focus window", "记录无焦点窗口信号"),
     ("anr_dump", r"AnrManager|dumpStackTraces|startAnrDump|Completed ANR", "记录 ANR 诊断采样或处理日志"),
     ("binder_signal", r"\bbinder\b|BinderProxy|IPCThreadState", "记录 Binder 相关信号"),
@@ -79,6 +88,19 @@ def _event_entities(line: str) -> dict[str, str]:
     process = package_name_from_am_anr_line(line)
     if process:
         entities["anrProcess"] = process
+    binder_tx = re.search(
+        r"(?:outgoing|incoming|pending)\s+transaction\s+(\d+):\s+\S+\s+from\s+(\d+):(\d+)\s+to\s+(\d+):(\d+)",
+        line,
+        re.IGNORECASE,
+    )
+    if binder_tx:
+        entities.update({
+            "transactionId": binder_tx.group(1),
+            "fromPid": binder_tx.group(2),
+            "fromTid": binder_tx.group(3),
+            "toPid": binder_tx.group(4),
+            "toTid": binder_tx.group(5),
+        })
     return entities
 
 
@@ -114,6 +136,9 @@ def _classify(line: str) -> tuple[str, str, dict[str, str] | None]:
                 "focus_granted": {"nativeFocus": "changed"},
                 "window_drawn": {"drawing": "reported_finished"},
                 "anr_reported": {"anr": "reported"},
+                "dumpsys_focus_none": {"dumpsysFocus": "none"},
+                "dumpsys_wait_queue": {"inputQueueNonEmpty": "true"},
+                "dumpsys_frozen": {"processFrozen": "true"},
             }.get(kind)
             if kind == "window_ineligible":
                 match = re.search(r"\b(NOT_VISIBLE|NOT_FOCUSABLE|NO_WINDOW)\b", line)
@@ -203,7 +228,12 @@ def build_reconstruction(
                 "eventId": f"evt-{digest}", "sourceKind": kind, "eventType": event_type,
                 "timestamp": parsed.isoformat(timespec="microseconds") if parsed else None,
                 "clockDomain": domain, "deltaTSeconds": delta,
-                "timeBasis": "trace_snapshot" if kind == "trace" and parsed else "log_timestamp" if parsed else "unknown",
+                "timeBasis": (
+                    "trace_snapshot" if kind == "trace" and parsed
+                    else "dumpsys_snapshot" if kind in ("dumpsys_input", "dumpsys_window", "dumpsys_activity", "binder_logs")
+                    else "log_timestamp" if parsed
+                    else "unknown"
+                ),
                 "summary": summary, "rawLine": line, "entities": entities,
                 "stateBefore": None, "stateAfter": state, "certainty": "observed",
                 "configuredTimeoutMs": int(timeout.group(1)) if timeout else None,
@@ -285,6 +315,7 @@ _KEY_SIGNAL = re.compile(
 _CRITICAL_EVENTS = {
     "anr_reported", "pre_anr_warning", "focus_wait_started", "focus_wait_reset",
     "focus_granted", "input_ack_timeout", "no_focus_signal",
+    "dumpsys_focus_none", "dumpsys_wait_queue", "dumpsys_sync_barrier", "binder_transaction",
 }
 
 

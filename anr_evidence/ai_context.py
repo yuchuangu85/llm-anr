@@ -16,7 +16,11 @@ from .anr_strategy import ANR_TYPE_STRATEGIES, AnrTypeStrategy, strategy_for_anr
 from .anrmanager_parser import classify_anr_reason, parse_anrmanager_block
 from .constants import TIME_ANCHOR_PRECEDENCE
 from .cross_source_fusion import fuse_cross_source_evidence
-from .dumpsys_parser import build_dumpsys_summary
+from .dumpsys_parser import (
+    build_dumpsys_summary,
+    correlate_binder_transactions,
+    extract_dumpsys_observation_lines,
+)
 from .root_cause_hints import (
     infer_root_cause_pattern_hints_from_ids,
     infer_root_cause_pattern_hints_from_texts,
@@ -768,22 +772,42 @@ def _build_groups(
         # Cross-source confidence fusion: promote trace/AnrManager hints
         # whose findings are corroborated by logcat / event_log / kernel
         # log signals (e.g. MAIN_BINDER_WAIT_REPLY + "Slow binder
-        # transaction" -> critical), scoped to target PID/package.
-        target_pid = (trace.get("metadata") or {}).get("pid")
+        # transaction" -> critical) and correlate active binder_logs edges
+        # with peer process trace stacks.
+        anchor_pid_match = re.search(r"\bam_anr\s*:\s*\[\s*\d+\s*,\s*(\d+)\s*,", anchor.get("line") or "")
+        target_pid = (
+            (trace.get("metadata") or {}).get("pid")
+            or (anrmanager_summary or {}).get("anrPid")
+            or (anchor_pid_match.group(1) if anchor_pid_match else None)
+        )
+        main_sys_tid = (
+            ((trace.get("metadata") or {}).get("mainThread") or {}).get("sysTid")
+            or target_pid
+        )
         dumpsys_summary = build_dumpsys_summary(
             sources,
             target_package=effective_package_name,
             target_pid=target_pid,
         )
-        if trace.get("traceHints"):
+        binder_correlations = correlate_binder_transactions(
+            (dumpsys_summary or {}).get("binder"),
+            target_pid=target_pid,
+            main_sys_tid=main_sys_tid,
+            companion_traces=trace.get("companionProcessTraces"),
+            raw_trace_content=(sources.get("trace") or {}).get("content"),
+        )
+        if binder_correlations and dumpsys_summary is not None:
+            dumpsys_summary["binderCorrelations"] = binder_correlations
+        if trace.get("traceHints") or binder_correlations:
             trace["traceHints"] = fuse_cross_source_evidence(
-                trace["traceHints"],
+                list(trace.get("traceHints") or []),
                 logcat_text="\n".join(merged_logcat_lines),
                 event_log_text="\n".join(event_lines),
                 kernel_log_text=kernel_log_content,
                 anrmanager_summary=anrmanager_summary,
                 target_package=effective_package_name,
                 target_pid=target_pid,
+                binder_correlations=binder_correlations,
             )
         sync_barrier_hint = _detect_sync_barrier_hint(
             trace,
@@ -801,6 +825,7 @@ def _build_groups(
             anrmanager_summary,
             meminfo_result.lines if meminfo_result else [],
         )
+        dumpsys_obs = extract_dumpsys_observation_lines(dumpsys_summary)
 
         group = {
             "id": _group_id(anchor_dt),
@@ -833,6 +858,8 @@ def _build_groups(
             "dumpsysSummary": dumpsys_summary,
             "completeness": _completeness(sources, trace.get("lines", []), merged_logcat_lines, event_lines, meminfo_result.lines if meminfo_result else []),
         }
+        for obs_key, obs_lines in dumpsys_obs.items():
+            group[obs_key] = {"lines": obs_lines, "warnings": []}
         groups.append(group)
     groups = _prepare_group_identities(package, groups, options)
     _link_cascade_related_groups(groups)
@@ -1893,6 +1920,23 @@ def _append_dumpsys_summary_section(lines: list[str], summary: dict[str, Any] | 
             lines.append(
                 f"- Binder {tx['kind']} tx `{tx['transactionId']}`: "
                 f"`{tx['fromPid']}:{tx['fromTid']} -> {tx['toPid']}:{tx['toTid']}` (code=`{tx.get('code')}`)"
+            )
+    correlations = summary.get("binderCorrelations") or []
+    if correlations:
+        lines.append("- **Binder 跨进程串联线索（候选快照关联）**：")
+        for corr in correlations[:4]:
+            peer = corr.get("peerProcessName") or f"pid={corr.get('toPid')}"
+            if corr.get("peerPoolSaturated"):
+                detail = "toTid=0（对端 Binder 线程池疑似耗尽/排队）"
+            elif isinstance(corr.get("peerThread"), dict):
+                pth = corr["peerThread"]
+                frame = pth.get("javaTopFrame") or pth.get("nativeTopFrame") or "unknown"
+                detail = f"对端线程 `{pth.get('name') or '?'}` state=`{pth.get('state') or '?'}` frame=`{frame}`"
+            else:
+                detail = "未在 trace 中匹配到对端线程栈"
+            lines.append(
+                f"  - tx `{corr.get('transactionId')}`: `{corr.get('fromPid')}:{corr.get('fromTid')}` -> "
+                f"`{peer}({corr.get('toPid')}:{corr.get('toTid')})` · {detail}"
             )
     lines.append("")
 

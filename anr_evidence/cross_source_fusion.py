@@ -273,6 +273,7 @@ def fuse_cross_source_evidence(
     anrmanager_summary: dict[str, Any] | None = None,
     target_package: str | None = None,
     target_pid: str | int | None = None,
+    binder_correlations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return a new hint list with confidence promoted where corroborated.
 
@@ -281,13 +282,18 @@ def fuse_cross_source_evidence(
     promote that hint's ``confidence`` by one ladder step and append a
     ``corroboratingEvidence`` entry recording (source, regex, label).
 
-    Additionally, a single-snapshot ``NATIVE_POLL_AMBIGUOUS`` hint (where
-    ``schedstat`` is lifetime-cumulative) is upgraded to ``NATIVE_POLL_BUT_BUSY``
-    (``strong``) when corroborated by window-level Looper/Choreographer slow
-    logs or high target-process CPU% in a valid AnrManager window.
+    Additionally:
+    - A single-snapshot ``NATIVE_POLL_AMBIGUOUS`` hint (where ``schedstat`` is
+      lifetime-cumulative) is upgraded to ``NATIVE_POLL_BUT_BUSY`` (``strong``)
+      when corroborated by window-level Looper/Choreographer slow logs or high
+      target-process CPU% in a valid AnrManager window.
+    - Active cross-process ``binder_correlations`` (from ``binder_logs`` +
+      companion/raw traces) promote ``MAIN_BINDER_WAIT_REPLY`` and emit a
+      ``BINDER_PEER_CORRELATED`` hint tying client ``pid:tid`` to peer
+      ``toPid:toTid`` (or peer binder pool saturation when ``toTid == "0"``).
     """
 
-    if not hints:
+    if not hints and not binder_correlations:
         return list(hints or [])
 
     rules_by_id: dict[str, list[dict[str, Any]]] = {}
@@ -356,6 +362,26 @@ def fuse_cross_source_evidence(
                         "regex": hit,
                         "label": rule.get("evidenceLabel", ""),
                     })
+        if new_hint.get("id") == "MAIN_BINDER_WAIT_REPLY" and binder_correlations:
+            top_corr = binder_correlations[0]
+            peer_label = top_corr.get("peerProcessName") or f"pid={top_corr.get('toPid')}"
+            peer_tid = top_corr.get("toTid") or "?"
+            detail = (
+                f"{top_corr.get('fromPid')}:{top_corr.get('fromTid')} -> "
+                f"{peer_label}({top_corr.get('toPid')}:{peer_tid})"
+            )
+            if top_corr.get("peerPoolSaturated"):
+                detail += " [peer binder pool saturated / toTid=0]"
+            elif isinstance(top_corr.get("peerThread"), dict):
+                pth = top_corr["peerThread"]
+                frame = pth.get("javaTopFrame") or pth.get("nativeTopFrame") or pth.get("state") or "unknown"
+                detail += f" [{pth.get('name') or 'peer'} state={pth.get('state') or '?'} frame={frame}]"
+            triggered.append({
+                "source": "binder_logs",
+                "regex": f"tx={top_corr.get('transactionId')}",
+                "label": f"binder_logs + trace 跨进程串联: {detail}",
+            })
+            new_hint["binderCorrelations"] = list(binder_correlations)
         if triggered:
             old_conf = new_hint.get("confidence", "weak")
             new_hint["confidence"] = _promote(old_conf)
@@ -364,6 +390,46 @@ def fuse_cross_source_evidence(
                 list(new_hint.get("corroboratingEvidence", [])) + triggered
             )
         promoted.append(new_hint)
+
+    if binder_correlations and not any(h.get("id") == "BINDER_PEER_CORRELATED" for h in promoted):
+        has_main_binder = any(h.get("id") == "MAIN_BINDER_WAIT_REPLY" for h in promoted)
+        top = binder_correlations[0]
+        peer_name = top.get("peerProcessName") or f"pid={top.get('toPid')}"
+        peer_thread = top.get("peerThread") if isinstance(top.get("peerThread"), dict) else None
+        peer_blocked = bool(
+            top.get("peerPoolSaturated")
+            or (peer_thread and (
+                peer_thread.get("lockOwnerTid")
+                or peer_thread.get("waitSignals")
+                or str(peer_thread.get("state") or "").lower() in {"blocked", "waiting", "timedwaiting"}
+            ))
+        )
+        edge_desc = f"{top.get('fromPid')}:{top.get('fromTid')} -> {peer_name}({top.get('toPid')}:{top.get('toTid')})"
+        if top.get("peerPoolSaturated"):
+            status_desc = "toTid=0，对端 Binder 线程池疑似耗尽/无空闲线程接单"
+        elif peer_thread:
+            frame = peer_thread.get("javaTopFrame") or peer_thread.get("nativeTopFrame") or "unknown"
+            lock_note = f"，等待 tid={peer_thread['lockOwnerTid']} 持锁" if peer_thread.get("lockOwnerTid") else ""
+            status_desc = f"对端线程 `{peer_thread.get('name') or '?'}` (state={peer_thread.get('state') or '?'}) 位于 `{frame}`{lock_note}"
+        else:
+            status_desc = "已在 binder_logs 中定位对端 PID/TID，但 trace 中未捕获该对端线程完整栈"
+        promoted.append({
+            "id": "BINDER_PEER_CORRELATED",
+            "category": "ipc_binder",
+            "severity": "critical" if (has_main_binder or peer_blocked) else "warning",
+            "confidence": "critical" if (has_main_binder and peer_blocked) else "strong",
+            "scope": "cross_process",
+            "binderCorrelations": list(binder_correlations),
+            "message": (
+                f"binder_logs 与堆栈跨进程自动串联到活跃事务 tx={top.get('transactionId')} ({edge_desc})：{status_desc}。"
+                "（此为快照串联线索，需结合时间窗口确认是否覆盖完整 ANR 超时。）"
+            ),
+            "wikiRefs": ["wiki/Binder-ANR.md"],
+            "nextActions": [
+                "核对对端进程及目标 Binder 线程的锁持有链或耗时调用栈",
+                "确认 binder_logs 采集时刻与 ANR 锚点时间是否处于同一卡顿窗口",
+            ],
+        })
     return promoted
 
 

@@ -30,6 +30,8 @@ from anr_evidence import (
     write_agent_result_to_workspace,
 )
 from anr_evidence.ai_agent import (
+    AgentTurn,
+    AiAgentResult,
     ReProbeRequest,
     _build_manager_prompt,
     _execute_re_probe,
@@ -41,6 +43,8 @@ from anr_evidence.reconstruction import refresh_reconstruction
 from anr_evidence.report_validation import (
     CONSERVATIVE_FLAGS,
     FINAL_REPORT_SECTIONS,
+    extract_analysis_slots,
+    markdown_records,
     validate_workspace_content,
 )
 
@@ -609,6 +613,553 @@ class P2SemanticConsistencyTests(unittest.TestCase):
             }
             fin = finalize_workspace_reports(ws_dir, review_records=review_records)
             self.assertTrue(fin["deliverable"], f"Review record should resolve needs_review: {fin}")
+
+    def test_anr_type_prose_conflict_and_negation_exemption(self) -> None:
+        # no_focus_window described as ACK timeout -> needs_review
+        recon_nfw, eid = self._make_recon("anr-01", "no_focus_window", [])
+        bad_nfw = _base_valid_payload(
+            "anr-01",
+            "no_focus_window",
+            eid,
+            primaryRootCauseDescription="已发布事件未 ACK 导致本次 ACK 超时。",
+        )
+        res = validate_workspace_content(
+            _build_workspace_analysis_text("anr-01", "no_focus_window", bad_nfw),
+            recon_nfw,
+            expected_group_id="anr-01",
+        )
+        self.assertEqual(res["status"], "needs_review")
+        self.assertTrue(any(i["code"] == "SEMANTIC_ANR_TYPE_PROSE_CONFLICT" for i in res["reviewItems"]))
+
+        # Negated wording ("非 ACK 超时") should NOT trigger
+        ok_nfw = _base_valid_payload(
+            "anr-01",
+            "no_focus_window",
+            eid,
+            primaryRootCauseDescription="无焦点窗口等待投递，非 ACK 超时。",
+        )
+        res_ok = validate_workspace_content(
+            _build_workspace_analysis_text("anr-01", "no_focus_window", ok_nfw),
+            recon_nfw,
+            expected_group_id="anr-01",
+        )
+        self.assertFalse(any(i["code"] == "SEMANTIC_ANR_TYPE_PROSE_CONFLICT" for i in res_ok["reviewItems"]))
+
+        # broadcast_timeout described as no focused window -> needs_review
+        recon_bc, eid_bc = self._make_recon("anr-01", "broadcast_timeout", [])
+        bad_bc = _base_valid_payload(
+            "anr-01",
+            "broadcast_timeout",
+            eid_bc,
+            primaryRootCauseDescription="应用无焦点窗口触发输入分发超时。",
+        )
+        res_bc = validate_workspace_content(
+            _build_workspace_analysis_text("anr-01", "broadcast_timeout", bad_bc),
+            recon_bc,
+            expected_group_id="anr-01",
+        )
+        self.assertEqual(res_bc["status"], "needs_review")
+        self.assertTrue(any(i["code"] == "SEMANTIC_ANR_TYPE_PROSE_CONFLICT" for i in res_bc["reviewItems"]))
+
+    def test_uncalibrated_clock_delta_triggers_needs_review_and_ack_clears(self) -> None:
+        recon, eid = self._make_recon("anr-01", "input_dispatching_timeout", [])
+        recon["events"].append({
+            "eventId": "evt-k01",
+            "sourceKind": "kernel_log",
+            "clockDomain": "monotonic",
+            "deltaTSeconds": None,
+            "rawLine": "[ 1234.567890] binder: 3100:3100 transaction failed",
+        })
+        bad_payload = _base_valid_payload(
+            "anr-01",
+            "input_dispatching_timeout",
+            eid,
+            primaryRootCauseDescription="dmesg 显示 ΔT=-2.1s 时发生 Binder 失败导致卡顿。",
+            evidenceGaps=["缺少完整事件流。"],
+        )
+        res = validate_workspace_content(
+            _build_workspace_analysis_text("anr-01", "input_dispatching_timeout", bad_payload),
+            recon,
+            expected_group_id="anr-01",
+        )
+        self.assertEqual(res["status"], "needs_review")
+        self.assertTrue(any(i["code"] == "SEMANTIC_UNCALIBRATED_CLOCK_DELTA" for i in res["reviewItems"]))
+
+        # Acknowledging clock calibration clears the review item
+        ok_payload = _base_valid_payload(
+            "anr-01",
+            "input_dispatching_timeout",
+            eid,
+            primaryRootCauseDescription="经 boottime 时钟域校准后，dmesg 显示 ΔT=-2.1s 时发生 Binder 失败。",
+            evidenceGaps=["需人工复核 boottime 校准偏移。"],
+        )
+        res_ok = validate_workspace_content(
+            _build_workspace_analysis_text("anr-01", "input_dispatching_timeout", ok_payload),
+            recon,
+            expected_group_id="anr-01",
+        )
+        self.assertFalse(any(i["code"] == "SEMANTIC_UNCALIBRATED_CLOCK_DELTA" for i in res_ok["reviewItems"]))
+
+
+class P2WritebackFidelityTests(unittest.TestCase):
+    def _extract_final_json(self, analysis_path: Path) -> tuple[dict[str, str], dict]:
+        text = analysis_path.read_text(encoding="utf-8")
+        slots, errors = extract_analysis_slots(text)
+        self.assertEqual(errors, [])
+        _, blocks, _ = markdown_records(slots["final-anr"])
+        json_blocks = [b for b in blocks if b["language"] == "json"]
+        self.assertEqual(len(json_blocks), 1)
+        return slots, json.loads(json_blocks[0]["text"])
+
+    def _binder_package(self) -> dict:
+        return {
+            "package_id": "P2-FIDELITY-BINDER",
+            "sources": {
+                "event_log": {
+                    "path": "events.log",
+                    "content": "08-22 10:00:05.000  1674  2963 I am_anr  : [0,3100,com.demo.pay,1,Input dispatching timed out]\n",
+                },
+                "trace": {
+                    "path": "trace.txt",
+                    "content": (
+                        "08-22 10:00:05.100 ----- pid 3100 -----\n"
+                        "Cmd line: com.demo.pay\n"
+                        "\"main\" prio=5 tid=1 Native\n"
+                        "  | sysTid=3100 nice=0\n"
+                        "  | state=S schedstat=( 12000000 10000000 20 ) utm=1 stm=0 core=0 HZ=100\n"
+                        "  at android.os.BinderProxy.transactNative(Native method)\n"
+                        "  at com.demo.pay.PayClient.submit(PayClient.java:88)\n"
+                    ),
+                },
+                "logcat": {
+                    "path": "logcat.txt",
+                    "content": (
+                        "08-22 10:00:05.200  1674  2963 I AnrManager: CPU usage from 5000ms to 0ms ago:\n"
+                        "08-22 10:00:05.200  1674  2963 I AnrManager:   6% 3100/com.demo.pay: 4% user + 2% kernel\n"
+                        "08-22 10:00:05.200  1674  2963 I AnrManager: 25% TOTAL: 15% user + 10% kernel\n"
+                        "08-22 10:00:05.210  1674  2963 I AnrManager: dumpAnrDebugInfo end: AnrDumpRecord{ "
+                        "Input dispatching timed out ProcessRecord{3100:com.demo.pay/u0a111} }\n"
+                    ),
+                },
+            },
+        }
+
+    def test_writeback_preserves_manager_hints_threads_sources_and_drops_hallucinations(self) -> None:
+        pkg = self._binder_package()
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = Path(tmp) / "ws"
+            ctx = build_ai_context_artifacts(pkg, AiContextOptions(package_name="com.demo.pay", out_dir=str(ws_dir)))
+            gid = ctx["groups"][0]["id"]
+            recon = json.loads((ws_dir / gid / "anr_reconstruction.json").read_text(encoding="utf-8"))
+            events = recon["events"]
+            ev_eventlog = next(e["eventId"] for e in events if e["sourceKind"] == "event_log")
+            ev_trace = next(e["eventId"] for e in events if e["sourceKind"] == "trace")
+            ev_logcat = next(e["eventId"] for e in events if e["sourceKind"] in ("logcat", "anr_manager"))
+
+            provider = ProviderConfig(kind=ProviderKind.OPENAI, model="gpt-4o", api_key="k")
+            agent_res = AiAgentResult(
+                package_id=pkg["package_id"],
+                config=AgentConfig(provider=provider),
+                iterations=[{
+                    "stack_lock": AgentTurn(
+                        agent_name="stack_lock", iteration=0, messages=[],
+                        response=json.dumps({
+                            "findings": [{
+                                "category": "native_block",
+                                "confidence": "high",
+                                "summary": "主线程阻塞于 BinderProxy.transactNative。",
+                                "blocked_thread": "main (tid=1)",
+                                "key_frames": ["android.os.BinderProxy.transactNative"],
+                                "evidence_refs": [ev_trace],
+                            }],
+                            "overall_assessment": "主线程等待跨进程 Binder 回复。",
+                        }, ensure_ascii=False),
+                    ),
+                    "cpu_memory": AgentTurn(agent_name="cpu_memory", iteration=0, messages=[], response="CPU 总负载 25%，未饱和。"),
+                    "io_binder": AgentTurn(agent_name="io_binder", iteration=0, messages=[], response="AnrManager 确认输入分发超时。"),
+                }],
+                integrated_report={
+                    "groupId": gid,
+                    "anrType": "input_dispatching_timeout",
+                    "primaryRootCauseHintId": "MAIN_BINDER_WAIT_REPLY",
+                    "supportingHintIds": ["MAIN_BINDER_WAIT_REPLY", "ANR_REASON_CLASSIFIED", "HALLUCINATED_HINT"],
+                    "blockingThread": {"tid": 1, "name": "main", "frame": "android.os.BinderProxy.transactNative"},
+                    "ownerThread": {"tid": None, "name": "Binder:system_server", "frame": None},
+                    "sourceAnalyses": {
+                        "trace": {"summary": "Trace 显示主线程停留在 BinderProxy.transactNative。", "keyEvidence": [ev_trace, "evt-fake"], "gaps": []},
+                        "eventLog": {"summary": "EventLog 在 10:00:05.000 记录 am_anr。", "keyEvidence": [ev_eventlog], "gaps": []},
+                        "logcat": {"summary": "AnrManager CPU 占用 25%，非整机打满。", "keyEvidence": [ev_logcat, "fake raw line"], "gaps": []},
+                    },
+                    "candidateChains": [{
+                        "rank": 1, "confidence": "medium",
+                        "summary": "主线程同步 Binder 阻塞导致输入分发超时。",
+                        "evidenceRefs": [ev_trace, ev_eventlog],
+                        **CONSERVATIVE_FLAGS,
+                    }],
+                    "candidateConclusions": [{
+                        "statement": "候选结论：主线程在 PayClient.submit 同步 Binder 等待超时。",
+                        "supportingEventIds": [ev_trace],
+                        "tentative": True,
+                        **CONSERVATIVE_FLAGS,
+                    }],
+                    "remediationDrafts": [{"title": "将 PayClient.submit 移至后台线程", "actionDraft": "改为异步 IPC 调用。", **CONSERVATIVE_FLAGS}],
+                    "globalLimitations": ["缺少对端进程同步堆栈，结论仅作候选。"],
+                    **CONSERVATIVE_FLAGS,
+                },
+            )
+
+            write_agent_result_to_workspace(agent_res, ws_dir)
+            slots, final_json = self._extract_final_json(ws_dir / gid / "anr_analysis.md")
+
+            self.assertEqual(final_json["primaryRootCauseHintId"], "MAIN_BINDER_WAIT_REPLY")
+            self.assertIn("MAIN_BINDER_WAIT_REPLY", final_json["supportingHintIds"])
+            self.assertIn("ANR_REASON_CLASSIFIED", final_json["supportingHintIds"])
+            self.assertNotIn("HALLUCINATED_HINT", final_json["supportingHintIds"])
+            self.assertEqual(final_json["blockingThread"], {"tid": "1", "name": "main", "frame": "android.os.BinderProxy.transactNative"})
+            self.assertEqual(final_json["ownerThread"], {"tid": None, "name": "Binder:system_server", "frame": None})
+            self.assertEqual(final_json["sourceAnalyses"]["trace"]["keyEvidence"], [ev_trace])
+            self.assertEqual(final_json["sourceAnalyses"]["eventLog"]["keyEvidence"], [ev_eventlog])
+            self.assertEqual(final_json["sourceAnalyses"]["logcat"]["keyEvidence"], [ev_logcat])
+            self.assertIn(ev_eventlog, slots["final-anr"])
+            self.assertIn("BinderProxy.transactNative", slots["final-anr"])
+
+            fin = finalize_workspace_reports(ws_dir)
+            self.assertTrue(fin["deliverable"], f"Expected deliverable, got: {fin}")
+            self.assertTrue((ws_dir / gid / "anr_report.html").is_file())
+
+    def test_writeback_falls_back_to_sub_agent_json_threads_refs_and_mentioned_hints(self) -> None:
+        pkg = self._binder_package()
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = Path(tmp) / "ws"
+            ctx = build_ai_context_artifacts(pkg, AiContextOptions(package_name="com.demo.pay", out_dir=str(ws_dir)))
+            gid = ctx["groups"][0]["id"]
+            recon = json.loads((ws_dir / gid / "anr_reconstruction.json").read_text(encoding="utf-8"))
+            trace_ev = next(e for e in recon["events"] if e["sourceKind"] == "trace")
+
+            provider = ProviderConfig(kind=ProviderKind.OPENAI, model="gpt-4o", api_key="k")
+            agent_res = AiAgentResult(
+                package_id=pkg["package_id"],
+                config=AgentConfig(provider=provider),
+                iterations=[{
+                    "stack_lock": AgentTurn(
+                        agent_name="stack_lock", iteration=0, messages=[],
+                        response="```json\n" + json.dumps({
+                            "findings": [{
+                                "category": "binder_reply_wait",
+                                "confidence": "high",
+                                "summary": "主线程卡在 BinderProxy.transactNative。",
+                                "blocked_thread": "main (tid=1)",
+                                "owner_thread": "Worker-2 (tid=14)",
+                                "key_frames": ["android.os.BinderProxy.transactNative"],
+                                "evidence_refs": [trace_ev["rawLine"].strip()],
+                            }],
+                            "overall_assessment": "堆栈存在同步 Binder 阻塞特征。",
+                        }, ensure_ascii=False) + "\n```",
+                    ),
+                }],
+                integrated_report={
+                    "groupId": gid,
+                    "candidateChains": [],
+                    "candidateConclusions": [{
+                        "statement": "结合 MAIN_BINDER_WAIT_REPLY 提示，主线程疑似同步 IPC 阻塞。",
+                        "supportingEventIds": [trace_ev["eventId"]],
+                        "tentative": True,
+                        **CONSERVATIVE_FLAGS,
+                    }],
+                    "remediationDrafts": [{"title": "排查主线程同步 Binder", "actionDraft": "移出主线程。", **CONSERVATIVE_FLAGS}],
+                    "globalLimitations": ["仅单次堆栈快照，需人工复核。"],
+                    **CONSERVATIVE_FLAGS,
+                },
+            )
+
+            write_agent_result_to_workspace(agent_res, ws_dir)
+            _, final_json = self._extract_final_json(ws_dir / gid / "anr_analysis.md")
+
+            self.assertIsNone(final_json["primaryRootCauseHintId"])
+            self.assertIn("MAIN_BINDER_WAIT_REPLY", final_json["supportingHintIds"])
+            self.assertEqual(final_json["blockingThread"], {"tid": "1", "name": "main", "frame": "android.os.BinderProxy.transactNative"})
+            self.assertEqual(final_json["ownerThread"], {"tid": "14", "name": "Worker-2", "frame": None})
+            self.assertEqual(final_json["sourceAnalyses"]["trace"]["keyEvidence"], [trace_ev["eventId"]])
+            self.assertIn("BinderProxy.transactNative", final_json["sourceAnalyses"]["trace"]["summary"])
+
+            fin = finalize_workspace_reports(ws_dir)
+            self.assertTrue(fin["deliverable"], f"Expected deliverable, got: {fin}")
+
+    def test_writeback_isolates_multi_group_sub_agent_findings_and_reports(self) -> None:
+        pkg = {
+            "package_id": "P2-MULTI-GROUP",
+            "sources": {
+                "event_log": {
+                    "path": "events.log",
+                    "content": (
+                        "08-22 10:00:05.000  1674  2963 I am_anr  : [0,3100,com.demo.alpha,1,Input dispatching timed out]\n"
+                        "08-22 10:02:05.000  1674  2963 I am_anr  : [0,4200,com.demo.beta,1,Broadcast of Intent { act=com.demo.beta.SYNC }]\n"
+                    ),
+                },
+                "trace": {
+                    "path": "trace.txt",
+                    "content": (
+                        "08-22 10:00:05.100 ----- pid 3100 -----\n"
+                        "Cmd line: com.demo.alpha\n"
+                        "\"main\" prio=5 tid=1 Native\n"
+                        "  | sysTid=3100 nice=0\n"
+                        "  | state=S schedstat=( 10000000 10000000 10 ) utm=1 stm=0 core=0 HZ=100\n"
+                        "  at android.os.BinderProxy.transactNative(Native method)\n"
+                        "  at com.demo.alpha.AlphaActivity.onClick(AlphaActivity.java:20)\n\n"
+                        "08-22 10:02:05.100 ----- pid 4200 -----\n"
+                        "Cmd line: com.demo.beta\n"
+                        "\"main\" prio=5 tid=1 Runnable\n"
+                        "  | sysTid=4200 nice=0\n"
+                        "  | state=D schedstat=( 15000000 10000000 10 ) utm=1 stm=0 core=1 HZ=100\n"
+                        "  at android.database.sqlite.SQLiteConnection.nativeExecuteForCursorWindow(Native method)\n"
+                        "  at com.demo.beta.BetaReceiver.onReceive(BetaReceiver.java:33)\n"
+                    ),
+                },
+                "logcat": {"path": "logcat.txt", "content": ""},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = Path(tmp) / "ws"
+            ctx = build_ai_context_artifacts(pkg, AiContextOptions(out_dir=str(ws_dir)))
+            self.assertEqual(len(ctx["groups"]), 2)
+            gid_a, gid_b = ctx["groups"][0]["id"], ctx["groups"][1]["id"]
+            recon_a = json.loads((ws_dir / gid_a / "anr_reconstruction.json").read_text(encoding="utf-8"))
+            recon_b = json.loads((ws_dir / gid_b / "anr_reconstruction.json").read_text(encoding="utf-8"))
+            ev_a = recon_a["events"][0]["eventId"]
+            ev_b = recon_b["events"][0]["eventId"]
+
+            provider = ProviderConfig(kind=ProviderKind.OPENAI, model="gpt-4o", api_key="k")
+            agent_res = AiAgentResult(
+                package_id=pkg["package_id"],
+                config=AgentConfig(provider=provider),
+                iterations=[{
+                    "stack_lock": AgentTurn(
+                        agent_name="stack_lock", iteration=0, messages=[],
+                        response=json.dumps({
+                            "findings": [
+                                {
+                                    "groupId": gid_a,
+                                    "category": "binder_reply_wait",
+                                    "confidence": "high",
+                                    "summary": "ALPHA_ONLY_BINDER_FINDING",
+                                    "blocked_thread": "main (tid=1)",
+                                    "key_frames": ["com.demo.alpha.AlphaActivity.onClick"],
+                                    "evidence_refs": [ev_a],
+                                },
+                                {
+                                    "groupId": gid_b,
+                                    "category": "io_block",
+                                    "confidence": "high",
+                                    "summary": "BETA_ONLY_SQLITE_FINDING",
+                                    "blocked_thread": "main (tid=1)",
+                                    "key_frames": ["com.demo.beta.BetaReceiver.onReceive"],
+                                    "evidence_refs": [ev_b],
+                                },
+                            ],
+                            "overall_assessment": "两个独立事故分别阻塞于 Binder 与 SQLite。",
+                        }, ensure_ascii=False),
+                    ),
+                }],
+                integrated_report={
+                    "groups": [
+                        {
+                            "groupId": gid_a,
+                            "primaryRootCauseHintId": "MAIN_BINDER_WAIT_REPLY",
+                            "candidateChains": [{"rank": 1, "confidence": "medium", "summary": "Alpha Binder 阻塞", "evidenceRefs": [ev_a], **CONSERVATIVE_FLAGS}],
+                            "candidateConclusions": [{"statement": "Alpha 候选结论", "supportingEventIds": [ev_a], "tentative": True, **CONSERVATIVE_FLAGS}],
+                            "remediationDrafts": [{"title": "优化 Alpha Binder", "actionDraft": "异步化", **CONSERVATIVE_FLAGS}],
+                            "globalLimitations": ["Alpha 缺对端 trace。"],
+                            **CONSERVATIVE_FLAGS,
+                        },
+                        {
+                            "groupId": gid_b,
+                            "primaryRootCauseHintId": "MAIN_DB_BLOCKED",
+                            "candidateChains": [{"rank": 1, "confidence": "medium", "summary": "Beta SQLite 阻塞", "evidenceRefs": [ev_b], **CONSERVATIVE_FLAGS}],
+                            "candidateConclusions": [{"statement": "Beta 候选结论", "supportingEventIds": [ev_b], "tentative": True, **CONSERVATIVE_FLAGS}],
+                            "remediationDrafts": [{"title": "优化 Beta SQLite", "actionDraft": "移出 onReceive", **CONSERVATIVE_FLAGS}],
+                            "globalLimitations": ["Beta 缺完整 IO 日志。"],
+                            **CONSERVATIVE_FLAGS,
+                        },
+                    ],
+                    "candidateChains": [],
+                    "candidateConclusions": [],
+                    "remediationDrafts": [],
+                    "globalLimitations": ["双组独立分析。"],
+                    **CONSERVATIVE_FLAGS,
+                },
+            )
+
+            write_agent_result_to_workspace(agent_res, ws_dir)
+            slots_a, json_a = self._extract_final_json(ws_dir / gid_a / "anr_analysis.md")
+            slots_b, json_b = self._extract_final_json(ws_dir / gid_b / "anr_analysis.md")
+
+            self.assertIn("ALPHA_ONLY_BINDER_FINDING", slots_a["trace"])
+            self.assertNotIn("BETA_ONLY_SQLITE_FINDING", slots_a["trace"])
+            self.assertEqual(json_a["primaryRootCauseHintId"], "MAIN_BINDER_WAIT_REPLY")
+            self.assertEqual(json_a["blockingThread"]["frame"], "com.demo.alpha.AlphaActivity.onClick")
+
+            self.assertIn("BETA_ONLY_SQLITE_FINDING", slots_b["trace"])
+            self.assertNotIn("ALPHA_ONLY_BINDER_FINDING", slots_b["trace"])
+            self.assertEqual(json_b["primaryRootCauseHintId"], "MAIN_DB_BLOCKED")
+            self.assertEqual(json_b["blockingThread"]["frame"], "com.demo.beta.BetaReceiver.onReceive")
+
+            fin = finalize_workspace_reports(ws_dir)
+            self.assertTrue(fin["deliverable"], f"Both groups should finalize cleanly: {fin}")
+            self.assertTrue((ws_dir / gid_a / "anr_report.html").is_file())
+            self.assertTrue((ws_dir / gid_b / "anr_report.html").is_file())
+
+
+class P2BinderCorrelationAndDumpsysReconTests(unittest.TestCase):
+    def _cross_process_binder_package(self) -> dict:
+        return {
+            "package_id": "P2-CROSS-BINDER",
+            "sources": {
+                "event_log": {
+                    "path": "events.log",
+                    "content": "08-23 11:00:05.000  1674  2963 I am_anr  : [0,3100,com.demo.client,1,Input dispatching timed out]\n",
+                },
+                "trace": {
+                    "path": "trace.txt",
+                    "content": (
+                        "08-23 11:00:05.100 ----- pid 3100 -----\n"
+                        "Cmd line: com.demo.client\n"
+                        "\"main\" prio=5 tid=1 Native\n"
+                        "  | sysTid=3100 nice=0\n"
+                        "  | state=S schedstat=( 12000000 10000000 20 ) utm=1 stm=0 core=0 HZ=100\n"
+                        "  at android.os.BinderProxy.transactNative(Native method)\n"
+                        "  at com.demo.client.MainActivity.queryStatus(MainActivity.java:77)\n\n"
+                        "08-23 11:00:05.150 ----- pid 1674 -----\n"
+                        "Cmd line: system_server\n"
+                        "\"Binder:1674_3\" prio=5 tid=22 Blocked\n"
+                        "  | sysTid=1890 nice=0\n"
+                        "  | state=S schedstat=( 5000000 5000000 10 ) utm=0 stm=0 core=1 HZ=100\n"
+                        "  at com.android.server.am.ActivityManagerService.getProcessInfo(ActivityManagerService.java:4201)\n"
+                        "  - waiting to lock <0x09abcdef> (a com.android.server.am.ActivityManagerService) held by thread 15\n"
+                    ),
+                },
+                "logcat": {"path": "logcat.txt", "content": ""},
+                "dumpsys_input": {
+                    "path": "dumpsys_input.txt",
+                    "content": (
+                        "Input Dispatcher State:\n"
+                        "  FocusedApplications:\n"
+                        "    displayId=0, name='ActivityRecord{123 u0 com.demo.client/.MainActivity}'\n"
+                        "  FocusedWindows:\n"
+                        "    displayId=0, name='<none>'\n"
+                        "  0: channelName='123 com.demo.client/MainActivity (server)'\n"
+                        "    WaitQueue: length=3\n"
+                    ),
+                },
+                "dumpsys_window": {
+                    "path": "dumpsys_window.txt",
+                    "content": (
+                        "  mCurrentFocus=null\n"
+                        "  BLASTSyncEngine: SyncGroup 88 waiting on Surface(MainActivity)\n"
+                    ),
+                },
+                "binder_logs": {
+                    "path": "binder_transactions.txt",
+                    "content": (
+                        "  outgoing transaction 900123: 00000000 from 3100:3100 to 1674:1890 code 14 flags 10\n"
+                        "  incoming transaction 900123: 00000000 from 3100:3100 to 1674:1890 code 14 flags 10\n"
+                    ),
+                },
+            },
+        }
+
+    def test_binder_cross_process_auto_correlation_promotes_hint_and_emits_peer_hint(self) -> None:
+        pkg = self._cross_process_binder_package()
+        ctx = build_ai_context(pkg, AiContextOptions(package_name="com.demo.client"))
+        grp = ctx.groups[0]
+
+        correlations = (grp.get("dumpsysSummary") or {}).get("binderCorrelations") or []
+        self.assertEqual(len(correlations), 1)
+        corr = correlations[0]
+        self.assertEqual(corr["transactionId"], "900123")
+        self.assertEqual(corr["fromPid"], "3100")
+        self.assertEqual(corr["toPid"], "1674")
+        self.assertEqual(corr["toTid"], "1890")
+        self.assertTrue(corr["pairedIncoming"])
+        self.assertFalse(corr["peerPoolSaturated"])
+        self.assertEqual(corr["peerProcessName"], "system_server")
+        self.assertIsNotNone(corr["peerThread"])
+        self.assertEqual(corr["peerThread"]["name"], "Binder:1674_3")
+        self.assertEqual(corr["peerThread"]["lockOwnerTid"], "15")
+
+        hints = {h["id"]: h for h in grp["trace"].get("traceHints") or []}
+        self.assertIn("MAIN_BINDER_WAIT_REPLY", hints)
+        self.assertEqual(hints["MAIN_BINDER_WAIT_REPLY"]["confidence"], "critical")
+        self.assertTrue(any(e["source"] == "binder_logs" for e in hints["MAIN_BINDER_WAIT_REPLY"].get("corroboratingEvidence") or []))
+
+        self.assertIn("BINDER_PEER_CORRELATED", hints)
+        self.assertEqual(hints["BINDER_PEER_CORRELATED"]["confidence"], "critical")
+        self.assertIn("system_server", hints["BINDER_PEER_CORRELATED"]["message"])
+        self.assertIn("Binder 跨进程串联线索", ctx.cache_markdown)
+
+    def test_binder_peer_pool_saturation_to_tid_zero(self) -> None:
+        pkg = self._cross_process_binder_package()
+        pkg["sources"]["binder_logs"]["content"] = (
+            "  outgoing transaction 900999: 00000000 from 3100:3100 to 1674:0 code 21 flags 10\n"
+        )
+        ctx = build_ai_context(pkg, AiContextOptions(package_name="com.demo.client"))
+        grp = ctx.groups[0]
+        corr = grp["dumpsysSummary"]["binderCorrelations"][0]
+        self.assertTrue(corr["peerPoolSaturated"])
+        hints = {h["id"]: h for h in grp["trace"].get("traceHints") or []}
+        self.assertIn("BINDER_PEER_CORRELATED", hints)
+        self.assertIn("toTid=0", hints["BINDER_PEER_CORRELATED"]["message"])
+
+    def test_dumpsys_and_binder_logs_ingested_into_reconstruction_events_and_citable_in_acceptance(self) -> None:
+        pkg = self._cross_process_binder_package()
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = Path(tmp) / "ws"
+            ctx = build_ai_context_artifacts(pkg, AiContextOptions(package_name="com.demo.client", out_dir=str(ws_dir)))
+            gid = ctx["groups"][0]["id"]
+            recon = json.loads((ws_dir / gid / "anr_reconstruction.json").read_text(encoding="utf-8"))
+            events = recon["events"]
+
+            dumpsys_input_events = [e for e in events if e["sourceKind"] == "dumpsys_input"]
+            dumpsys_window_events = [e for e in events if e["sourceKind"] == "dumpsys_window"]
+            binder_events = [e for e in events if e["sourceKind"] == "binder_logs"]
+
+            self.assertTrue(any(e["eventType"] == "dumpsys_focus_none" for e in dumpsys_input_events))
+            self.assertTrue(any(e["eventType"] == "dumpsys_wait_queue" for e in dumpsys_input_events))
+            self.assertTrue(any(e["eventType"] == "dumpsys_blast_sync" for e in dumpsys_window_events))
+            self.assertTrue(any(e["eventType"] == "binder_transaction" for e in binder_events))
+
+            binder_ev = next(e for e in binder_events if e["eventType"] == "binder_transaction")
+            self.assertEqual(binder_ev["certainty"], "observed")
+            self.assertIsNone(binder_ev["timestamp"])
+            self.assertEqual(binder_ev["clockDomain"], "unknown")
+            self.assertEqual(binder_ev["timeBasis"], "dumpsys_snapshot")
+            self.assertEqual(binder_ev["entities"].get("transactionId"), "900123")
+            self.assertEqual(binder_ev["entities"].get("toPid"), "1674")
+            self.assertEqual(binder_ev["entities"].get("toTid"), "1890")
+
+            # Citing dumpsys_input and binder_logs eventIds in final-anr must pass finalize cleanly
+            wait_ev = next(e for e in dumpsys_input_events if e["eventType"] == "dumpsys_wait_queue")
+            payload = _base_valid_payload(
+                gid,
+                "input_dispatching_timeout",
+                wait_ev["eventId"],
+                primaryRootCauseHintId="BINDER_PEER_CORRELATED",
+                supportingHintIds=["MAIN_BINDER_WAIT_REPLY", "BINDER_PEER_CORRELATED"],
+                blockingThread={"tid": "1", "name": "main", "frame": "android.os.BinderProxy.transactNative"},
+                ownerThread={"tid": "22", "name": "Binder:1674_3", "frame": "com.android.server.am.ActivityManagerService.getProcessInfo"},
+                sourceAnalyses={
+                    "trace": {"summary": "客户端主线程阻塞于 BinderProxy，对端 system_server 线程持锁等待。", "keyEvidence": [binder_ev["eventId"]], "gaps": []},
+                    "eventLog": {"summary": "EventLog 记录 am_anr。", "keyEvidence": [events[0]["eventId"]], "gaps": []},
+                    "logcat": {"summary": "dumpsys input 显示 WaitQueue=3 且无焦点窗口。", "keyEvidence": [wait_ev["eventId"], binder_ev["eventId"]], "gaps": []},
+                },
+            )
+            analysis_file = ws_dir / gid / "anr_analysis.md"
+            analysis_file.write_text(
+                _fill_existing_analysis(analysis_file.read_text(encoding="utf-8"), payload),
+                encoding="utf-8",
+            )
+            fin = finalize_workspace_reports(ws_dir)
+            self.assertTrue(fin["deliverable"], f"Expected deliverable with dumpsys/binder eventIds, got: {fin}")
+            self.assertTrue((ws_dir / gid / "anr_report.html").is_file())
 
 
 class P2EvalUpgradeTests(unittest.TestCase):

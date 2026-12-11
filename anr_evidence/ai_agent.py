@@ -435,6 +435,15 @@ MANAGER_SYSTEM_PROMPT = """你是一个 Android ANR 根因分析的总协调专�
       "requiresHumanConfirmation": true
     }
   ],
+  "primaryRootCauseHintId": "可选：来自当前组已提取 hints 的主提示 ID，未知则为 null",
+  "supportingHintIds": ["可选：来自当前组已提取 hints 的支撑提示 ID"],
+  "blockingThread": {"tid": null, "name": null, "frame": null},
+  "ownerThread": {"tid": null, "name": null, "frame": null},
+  "sourceAnalyses": {
+    "trace": {"summary": "可选：Trace 专项结论摘要", "keyEvidence": [], "gaps": []},
+    "eventLog": {"summary": "可选：EventLog 专项结论摘要", "keyEvidence": [], "gaps": []},
+    "logcat": {"summary": "可选：Logcat 与 AnrManager 专项结论摘要", "keyEvidence": [], "gaps": []}
+  },
 """ + ANR_CANDIDATE_FIELDS + """
   "finalJudgment": false,
   "notRootCauseYet": true,
@@ -1268,6 +1277,302 @@ def _sanitize_slot_prose(text: str, *, max_chars: int = 2400) -> str:
     return cleaned
 
 
+_THREAD_TID_RE = re.compile(r"\btid\s*=\s*(\d+)\b", re.IGNORECASE)
+_THREAD_NAME_PREFIX_RE = re.compile(r"^([^\s(（:：]+)")
+
+
+def _normalize_thread_info(
+    raw: Any,
+    *,
+    fallback_frames: list[str] | None = None,
+) -> dict[str, str | None]:
+    """Normalize blockingThread/ownerThread into {tid, name, frame} with str|None fields."""
+    tid: str | None = None
+    name: str | None = None
+    frame: str | None = None
+    if isinstance(raw, dict):
+        raw_tid = raw.get("tid")
+        if isinstance(raw_tid, int) and not isinstance(raw_tid, bool):
+            tid = str(raw_tid)
+        elif isinstance(raw_tid, str) and raw_tid.strip():
+            tid = _sanitize_slot_prose(raw_tid, max_chars=40)
+        raw_name = raw.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            name = _sanitize_slot_prose(raw_name, max_chars=120)
+        raw_frame = raw.get("frame")
+        if isinstance(raw_frame, str) and raw_frame.strip():
+            frame = _sanitize_slot_prose(raw_frame, max_chars=240)
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        m_tid = _THREAD_TID_RE.search(text)
+        if m_tid:
+            tid = m_tid.group(1)
+        m_name = _THREAD_NAME_PREFIX_RE.match(text)
+        if m_name and not m_name.group(1).lower().startswith("tid="):
+            name = _sanitize_slot_prose(m_name.group(1), max_chars=120)
+    if frame is None and fallback_frames:
+        for cand in fallback_frames:
+            if isinstance(cand, str) and cand.strip():
+                frame = _sanitize_slot_prose(cand, max_chars=240)
+                break
+    return {"tid": tid, "name": name, "frame": frame}
+
+
+def _extract_group_hints(
+    grev: dict[str, Any],
+    allowed_hints: set[str],
+    claim_texts: list[str],
+) -> tuple[str | None, list[str]]:
+    """Preserve valid primaryRootCauseHintId & supportingHintIds from manager output."""
+    if not allowed_hints:
+        return None, []
+    primary: str | None = None
+    raw_primary = grev.get("primaryRootCauseHintId")
+    if isinstance(raw_primary, str) and raw_primary in allowed_hints:
+        primary = raw_primary
+    elif isinstance(grev.get("candidateConclusions"), list) and grev["candidateConclusions"]:
+        first = grev["candidateConclusions"][0]
+        if isinstance(first, dict):
+            cand = first.get("hintId") or first.get("primaryRootCauseHintId")
+            if isinstance(cand, str) and cand in allowed_hints:
+                primary = cand
+
+    supporting: list[str] = []
+    seen: set[str] = set()
+    raw_supporting = grev.get("supportingHintIds")
+    if isinstance(raw_supporting, list):
+        for item in raw_supporting:
+            if isinstance(item, str) and item in allowed_hints and item not in seen:
+                seen.add(item)
+                supporting.append(item)
+    combined = "\n".join(t for t in claim_texts if isinstance(t, str))
+    for hint_id in sorted(allowed_hints):
+        if hint_id in seen or hint_id == primary:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(hint_id)}(?![A-Za-z0-9_])", combined):
+            seen.add(hint_id)
+            supporting.append(hint_id)
+    if primary and primary not in seen:
+        supporting.insert(0, primary)
+    return primary, supporting
+
+
+def _build_event_ref_index(recon: dict[str, Any]) -> dict[str, Any]:
+    events = [ev for ev in (recon.get("events") or []) if isinstance(ev, dict)]
+    valid_event_ids: set[str] = set()
+    valid_raw_lines: set[str] = set()
+    stripped_to_ids: dict[str, list[str]] = {}
+    by_source: dict[str, set[str]] = {"trace": set(), "eventLog": set(), "logcat": set()}
+    for ev in events:
+        eid = ev.get("eventId")
+        raw = ev.get("rawLine")
+        kind = ev.get("sourceKind")
+        if isinstance(eid, str) and eid:
+            valid_event_ids.add(eid)
+            if kind == "trace":
+                by_source["trace"].add(eid)
+            elif kind == "event_log":
+                by_source["eventLog"].add(eid)
+            elif kind in ("logcat", "anr_manager", "kernel_log", "dumpsys_input", "dumpsys_window", "dumpsys_activity", "binder_logs"):
+                by_source["logcat"].add(eid)
+        if isinstance(raw, str) and raw:
+            valid_raw_lines.add(raw)
+            if isinstance(eid, str) and eid:
+                key = raw.strip()
+                if key:
+                    stripped_to_ids.setdefault(key, []).append(eid)
+    return {
+        "events": events,
+        "valid_event_ids": valid_event_ids,
+        "valid_raw_lines": valid_raw_lines,
+        "stripped_to_ids": stripped_to_ids,
+        "by_source": by_source,
+    }
+
+
+def _resolve_valid_refs(
+    refs: Any,
+    ref_index: dict[str, Any],
+    *,
+    restrict_event_ids: set[str] | None = None,
+) -> list[str]:
+    if not isinstance(refs, list):
+        return []
+    valid_ids: set[str] = ref_index["valid_event_ids"]
+    valid_raw: set[str] = ref_index["valid_raw_lines"]
+    stripped_to_ids: dict[str, list[str]] = ref_index["stripped_to_ids"]
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for ref in refs:
+        if not isinstance(ref, str) or not ref.strip():
+            continue
+        candidate: str | None = None
+        if ref in valid_ids:
+            if restrict_event_ids is None or ref in restrict_event_ids:
+                candidate = ref
+        elif ref in valid_raw:
+            matched_ids = stripped_to_ids.get(ref.strip()) or []
+            if len(matched_ids) == 1:
+                if restrict_event_ids is None or matched_ids[0] in restrict_event_ids:
+                    candidate = matched_ids[0]
+            elif restrict_event_ids is None:
+                candidate = ref
+        else:
+            matched_ids = stripped_to_ids.get(ref.strip()) or []
+            if len(matched_ids) == 1:
+                if restrict_event_ids is None or matched_ids[0] in restrict_event_ids:
+                    candidate = matched_ids[0]
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            resolved.append(candidate)
+    return resolved
+
+
+def _extract_group_sub_agent_view(
+    parsed_sub: dict[str, Any] | None,
+    raw_prose: str,
+    *,
+    group_id: str,
+    multi_group: bool,
+    ref_index: dict[str, Any],
+    source_key: str,
+    group_package: str | None,
+) -> dict[str, Any]:
+    """Extract group-scoped findings, summary, markdown, and verified refs from a sub-agent."""
+    source_ids: set[str] = ref_index["by_source"].get(source_key, set())
+    if not isinstance(parsed_sub, dict):
+        return {
+            "findings": [],
+            "summary": raw_prose[:280] if (raw_prose and not multi_group) else "",
+            "markdown": raw_prose if (raw_prose and not multi_group) else "",
+            "keyEvidence": [],
+        }
+    all_findings = [f for f in (parsed_sub.get("findings") or []) if isinstance(f, dict)]
+    scoped_findings: list[dict[str, Any]] = []
+    key_evidence: list[str] = []
+    seen_ev: set[str] = set()
+    for finding in all_findings:
+        f_gid = finding.get("groupId")
+        f_refs = _resolve_valid_refs(finding.get("evidence_refs") or finding.get("evidenceRefs"), ref_index)
+        f_source_refs = _resolve_valid_refs(
+            finding.get("evidence_refs") or finding.get("evidenceRefs"),
+            ref_index,
+            restrict_event_ids=source_ids if source_ids else None,
+        )
+        if multi_group:
+            if isinstance(f_gid, str) and f_gid != group_id:
+                continue
+            pkg_match = bool(
+                group_package
+                and group_package in json.dumps(finding, ensure_ascii=False)
+            )
+            if f_gid != group_id and not f_refs and not pkg_match:
+                continue
+        scoped_findings.append(finding)
+        for ref in (f_source_refs or f_refs):
+            if ref not in seen_ev:
+                seen_ev.add(ref)
+                key_evidence.append(ref)
+
+    overall = parsed_sub.get("overall_assessment")
+    overall_clean = _sanitize_slot_prose(overall, max_chars=400) if isinstance(overall, str) and overall.strip() else ""
+
+    md_lines: list[str] = []
+    for f in scoped_findings:
+        cat = _sanitize_slot_prose(str(f.get("category") or "finding"), max_chars=60)
+        conf = _sanitize_slot_prose(str(f.get("confidence") or "medium"), max_chars=30)
+        summ = _sanitize_slot_prose(str(f.get("summary") or ""), max_chars=400)
+        rel = _sanitize_slot_prose(str(f.get("anr_relevance") or ""), max_chars=300)
+        line = f"- **[{cat} / {conf}]** {summ}" if summ else f"- **[{cat} / {conf}]**"
+        if rel:
+            line += f"（关联：{rel}）"
+        md_lines.append(line)
+    if overall_clean and (not multi_group or not md_lines):
+        md_lines.append(f"- **综合评估**：{overall_clean}")
+
+    summary_text = ""
+    if scoped_findings and isinstance(scoped_findings[0].get("summary"), str):
+        summary_text = _sanitize_slot_prose(scoped_findings[0]["summary"], max_chars=280)
+    elif overall_clean and not multi_group:
+        summary_text = overall_clean[:280]
+
+    return {
+        "findings": scoped_findings,
+        "summary": summary_text,
+        "markdown": "\n".join(md_lines) if md_lines else (raw_prose if not multi_group else ""),
+        "keyEvidence": key_evidence[:8],
+    }
+
+
+def _scope_group_report(
+    report: dict[str, Any],
+    scoped_reports: dict[str, dict[str, Any]],
+    group_id: str,
+    *,
+    multi_group: bool,
+) -> dict[str, Any]:
+    """Return group-scoped manager report without leaking peer groups' candidates."""
+    if group_id in scoped_reports:
+        return scoped_reports[group_id]
+    if not multi_group:
+        return report
+    filtered: dict[str, Any] = {
+        "groupId": group_id,
+        "globalLimitations": list(report.get("globalLimitations") or []),
+    }
+    for field_name in (
+        "candidateChains",
+        "candidateConclusions",
+        "remediationDrafts",
+        "inputEventAssessments",
+        "anrModel",
+        "simulationSteps",
+    ):
+        items = report.get(field_name)
+        if isinstance(items, list):
+            filtered[field_name] = [
+                item for item in items
+                if isinstance(item, dict) and item.get("groupId") == group_id
+            ]
+        else:
+            filtered[field_name] = []
+    return filtered
+
+
+def _render_observed_timeline(recon: dict[str, Any], *, max_items: int = 8) -> str:
+    events = [ev for ev in (recon.get("events") or []) if isinstance(ev, dict)]
+    if not events:
+        return "- 当前组无带时间戳的观测事件，请结合 `anr_reconstruction.md` 与原始日志核对（时间先后不等于因果）。"
+    priority_types = {"am_anr", "anr_manager_reason", "input_focus", "wm_focus", "trace_snapshot"}
+    picked: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for ev in events:
+        eid = ev.get("eventId") or ""
+        if ev.get("eventType") in priority_types and eid not in seen_ids:
+            seen_ids.add(eid)
+            picked.append(ev)
+    for ev in events:
+        if len(picked) >= max_items:
+            break
+        eid = ev.get("eventId") or ""
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            picked.append(ev)
+    picked = picked[:max_items]
+    picked.sort(key=lambda e: (e.get("timestamp") is None, e.get("timestamp") or "", e.get("eventId") or ""))
+    lines = []
+    for ev in picked:
+        ts = ev.get("timestamp") or "无时间戳"
+        dt = ev.get("deltaTSeconds")
+        dt_str = f" (ΔT={dt:+.3f}s)" if isinstance(dt, (int, float)) else ""
+        src = ev.get("sourceKind") or "unknown"
+        eid = ev.get("eventId") or ""
+        summ = _sanitize_slot_prose(str(ev.get("summary") or ev.get("rawLine") or ""), max_chars=140)
+        lines.append(f"- `{ts}`{dt_str} [{src}] `{eid}`: {summ}")
+    lines.append("- 注：以上为已观测里程碑，时间先后不等于因果关系。")
+    return "\n".join(lines)
+
+
 def write_agent_result_to_workspace(
     agent_result: AiAgentResult,
     workspace_root: str | Path,
@@ -1275,8 +1580,10 @@ def write_agent_result_to_workspace(
     """Write an ``AiAgentResult`` back into the 4-slot ``anr_analysis.md`` workspace
     and refresh independent reconstruction.
 
-    Preserves conservative flags (``finalJudgment=false``, ``notRootCauseYet=true``,
-    ``requiresHumanConfirmation=true``, ``executed=false``) and never bypasses
+    Preserves manager-provided hints, thread metadata, per-source summaries and
+    verified group-scoped evidence refs while enforcing conservative flags
+    (``finalJudgment=false``, ``notRootCauseYet=true``,
+    ``requiresHumanConfirmation=true``, ``executed=false``) and never bypassing
     explicit ``--finalize`` acceptance.
     """
     from .reconstruction import refresh_reconstruction
@@ -1293,12 +1600,20 @@ def write_agent_result_to_workspace(
         if isinstance(item, dict) and isinstance(item.get("groupId"), str)
     }
     last_turns = agent_result.iterations[-1] if agent_result.iterations else {}
-    stack_resp = _sanitize_slot_prose((last_turns.get("stack_lock").response or "") if last_turns.get("stack_lock") else "")
-    io_resp = _sanitize_slot_prose((last_turns.get("io_binder").response or "") if last_turns.get("io_binder") else "")
-    cpu_resp = _sanitize_slot_prose((last_turns.get("cpu_memory").response or "") if last_turns.get("cpu_memory") else "")
+    raw_stack = (last_turns.get("stack_lock").response or "") if last_turns.get("stack_lock") else ""
+    raw_io = (last_turns.get("io_binder").response or "") if last_turns.get("io_binder") else ""
+    raw_cpu = (last_turns.get("cpu_memory").response or "") if last_turns.get("cpu_memory") else ""
+    parsed_stack = _parse_manager_json(raw_stack) if raw_stack.strip() else None
+    parsed_io = _parse_manager_json(raw_io) if raw_io.strip() else None
+    parsed_cpu = _parse_manager_json(raw_cpu) if raw_cpu.strip() else None
+    stack_prose = _sanitize_slot_prose(raw_stack)
+    io_prose = _sanitize_slot_prose(raw_io)
+    cpu_prose = _sanitize_slot_prose(raw_cpu)
 
+    index_groups = index.get("groups", [])
+    multi_group = len(index_groups) > 1
     updated_groups: list[dict[str, Any]] = []
-    for group in index.get("groups", []):
+    for group in index_groups:
         gid = group["id"]
         group_dir = root / gid
         analysis_path = group_dir / "anr_analysis.md"
@@ -1307,25 +1622,21 @@ def write_agent_result_to_workspace(
             continue
         recon = json.loads(recon_path.read_text(encoding="utf-8")) if recon_path.is_file() else {}
         group_anr_type = recon.get("anrType") or (group.get("strategy") or {}).get("anrType") or "unknown"
-        grev = scoped_reports.get(gid, report)
+        group_package = (
+            (recon.get("inputIdentity") or {}).get("packageName")
+            or group.get("packageName")
+        )
+        grev = _scope_group_report(report, scoped_reports, gid, multi_group=multi_group)
 
         chains = grev.get("candidateChains") or []
         conclusions = grev.get("candidateConclusions") or []
         remediations = grev.get("remediationDrafts") or []
         gaps = list(grev.get("globalLimitations") or grev.get("evidenceGaps") or ["多智能体候选结论尚需人工复核原始日志与堆栈。"])
-        valid_event_ids = {
-            ev.get("eventId") for ev in (recon.get("events") or [])
-            if isinstance(ev, dict) and isinstance(ev.get("eventId"), str)
-        }
-        valid_raw_lines = {
-            ev.get("rawLine") for ev in (recon.get("events") or [])
-            if isinstance(ev, dict) and isinstance(ev.get("rawLine"), str)
-        }
+        ref_index = _build_event_ref_index(recon)
 
-        def _filter_refs(refs: Any) -> list[str]:
-            if not isinstance(refs, list):
-                return []
-            return [r for r in refs if isinstance(r, str) and (r in valid_event_ids or r in valid_raw_lines)]
+        def _filter_refs(refs: Any, *, restrict: set[str] | None = None) -> list[str]:
+            return _resolve_valid_refs(refs, ref_index, restrict_event_ids=restrict)
+
         def _clean_model_items(items: Any, default_item: dict[str, Any] | None) -> list[dict[str, Any]]:
             cleaned: list[dict[str, Any]] = []
             if isinstance(items, list):
@@ -1374,61 +1685,184 @@ def write_agent_result_to_workspace(
             if group_anr_type in {"input_dispatching_timeout", "no_focus_window"}
             else []
         )
-        top_desc = (
-            (conclusions[0].get("statement") if conclusions and isinstance(conclusions[0], dict) else None)
+        raw_top_desc = (
+            (grev.get("primaryRootCauseDescription") if isinstance(grev.get("primaryRootCauseDescription"), str) and grev["primaryRootCauseDescription"].strip() else None)
+            or (conclusions[0].get("statement") if conclusions and isinstance(conclusions[0], dict) else None)
             or (chains[0].get("summary") or chains[0].get("title") if chains and isinstance(chains[0], dict) else None)
             or "多智能体综合候选分析（需人工确认）"
         )
+        top_desc = _sanitize_slot_prose(str(raw_top_desc), max_chars=240)
 
         cleaned_chains = []
+        chain_all_refs: list[str] = []
+        claim_texts: list[str] = [top_desc]
         for idx, ch in enumerate(chains, 1):
             if not isinstance(ch, dict):
                 continue
+            ev_refs = _filter_refs(ch.get("evidenceRefs") or ch.get("evidence") or [])
+            chain_all_refs.extend(ev_refs)
+            summ = _sanitize_slot_prose(str(ch.get("summary") or ch.get("title") or ch.get("rationale") or "候选根因链"), max_chars=280)
+            claim_texts.append(summ)
+            if isinstance(ch.get("rationale"), str):
+                claim_texts.append(ch["rationale"])
             cleaned_chains.append({
                 "rank": ch.get("rank", idx),
                 "confidence": ch.get("confidence") or ch.get("confidenceLevel") or "weak",
-                "summary": ch.get("summary") or ch.get("title") or ch.get("rationale") or "候选根因链",
-                "evidence": _filter_refs(ch.get("evidenceRefs") or ch.get("evidence") or []),
+                "summary": summ,
+                "evidence": ev_refs,
                 **CONSERVATIVE_FLAGS,
             })
+        for conc in conclusions:
+            if isinstance(conc, dict):
+                chain_all_refs.extend(_filter_refs(conc.get("supportingEventIds") or conc.get("evidenceRefs") or []))
+                if isinstance(conc.get("statement"), str):
+                    claim_texts.append(conc["statement"])
+
         remediation_strings = [
-            (r.get("actionDraft") or r.get("title") or str(r)) if isinstance(r, dict) else str(r)
+            _sanitize_slot_prose(str(r.get("actionDraft") or r.get("title") or r), max_chars=300) if isinstance(r, dict) else _sanitize_slot_prose(str(r), max_chars=300)
             for r in remediations
         ] or ["请人工复核原始 Trace/EventLog/Logcat 后制定针对性修复方案。"]
+
+        # Group-scoped views from the 3 sub-agents
+        stack_view = _extract_group_sub_agent_view(
+            parsed_stack, stack_prose, group_id=gid, multi_group=multi_group,
+            ref_index=ref_index, source_key="trace", group_package=group_package,
+        )
+        cpu_view = _extract_group_sub_agent_view(
+            parsed_cpu, cpu_prose, group_id=gid, multi_group=multi_group,
+            ref_index=ref_index, source_key="eventLog", group_package=group_package,
+        )
+        io_view = _extract_group_sub_agent_view(
+            parsed_io, io_prose, group_id=gid, multi_group=multi_group,
+            ref_index=ref_index, source_key="logcat", group_package=group_package,
+        )
+
+        # Preserve valid hints from manager output intersected with current group's extracted hint inventory
+        allowed_hints = {
+            h for h in [
+                *(recon.get("rootCausePatternHints") or []),
+                *(recon.get("sourceHintIds") or []),
+            ]
+            if isinstance(h, str)
+        }
+        primary_hint_id, supporting_hint_ids = _extract_group_hints(grev, allowed_hints, claim_texts)
+
+        # Preserve blockingThread / ownerThread from manager output or group-scoped stack_lock finding
+        first_stack_finding = stack_view["findings"][0] if stack_view["findings"] else {}
+        stack_frames = first_stack_finding.get("key_frames") if isinstance(first_stack_finding.get("key_frames"), list) else None
+        if isinstance(grev.get("blockingThread"), dict):
+            blocking_thread = _normalize_thread_info(grev["blockingThread"])
+        else:
+            blocking_thread = _normalize_thread_info(
+                first_stack_finding.get("blocked_thread"),
+                fallback_frames=stack_frames,
+            )
+        if isinstance(grev.get("ownerThread"), dict):
+            owner_thread = _normalize_thread_info(grev["ownerThread"])
+        else:
+            owner_thread = _normalize_thread_info(first_stack_finding.get("owner_thread"))
+
+        # Preserve or synthesize structured per-source analyses with verified group-scoped refs
+        raw_sources = grev.get("sourceAnalyses") if isinstance(grev.get("sourceAnalyses"), dict) else {}
+        source_defaults = {
+            "trace": (
+                stack_view["summary"] or "多智能体 Stack/Lock 子分析摘要（候选未确认）。",
+                stack_view["keyEvidence"],
+                "需人工对照完整 Trace 核验。",
+            ),
+            "eventLog": (
+                cpu_view["summary"] or "多智能体 EventLog 时序分析摘要（候选未确认）。",
+                cpu_view["keyEvidence"],
+                "需人工对照 EventLog 原文核验。",
+            ),
+            "logcat": (
+                io_view["summary"] or "多智能体 I/O/Binder 与 CPU/Memory 子分析摘要（候选未确认）。",
+                io_view["keyEvidence"],
+                "需人工对照 logcat.txt 与 AnrManager 核验。",
+            ),
+        }
+        structured_sources: dict[str, dict[str, Any]] = {}
+        for src_name, (fallback_sum, sub_refs, fallback_gap) in source_defaults.items():
+            src_raw = raw_sources.get(src_name) if isinstance(raw_sources.get(src_name), dict) else {}
+            summary_val = src_raw.get("summary")
+            summary_clean = (
+                _sanitize_slot_prose(summary_val, max_chars=400)
+                if isinstance(summary_val, str) and summary_val.strip()
+                else fallback_sum
+            )
+            src_event_ids = ref_index["by_source"].get(src_name, set())
+            refs_from_mgr = _filter_refs(src_raw.get("keyEvidence"))
+            refs_from_chains = [r for r in chain_all_refs if r in src_event_ids]
+            merged_refs: list[str] = []
+            for r in [*refs_from_mgr, *sub_refs, *refs_from_chains]:
+                if r not in merged_refs:
+                    merged_refs.append(r)
+            merged_refs = merged_refs[:8]
+            raw_gaps = src_raw.get("gaps")
+            src_gaps = [
+                _sanitize_slot_prose(g, max_chars=240)
+                for g in (raw_gaps if isinstance(raw_gaps, list) else [])
+                if isinstance(g, str) and g.strip()
+            ]
+            if not merged_refs and not src_gaps:
+                src_gaps = [fallback_gap]
+            structured_sources[src_name] = {
+                "summary": summary_clean,
+                "keyEvidence": merged_refs,
+                "gaps": src_gaps,
+            }
 
         final_json = {
             "groupId": gid,
             "anrType": group_anr_type,
-            "primaryRootCauseHintId": None,
-            "primaryRootCauseDescription": str(top_desc)[:160],
-            "supportingHintIds": [],
-            "blockingThread": {"tid": None, "name": None, "frame": None},
-            "ownerThread": {"tid": None, "name": None, "frame": None},
-            "sourceAnalyses": {
-                "trace": {"summary": "多智能体 Stack/Lock 子分析摘要（候选未确认）。", "keyEvidence": [], "gaps": ["需人工对照完整 Trace 核验。"]},
-                "eventLog": {"summary": "多智能体 EventLog 时序分析摘要（候选未确认）。", "keyEvidence": [], "gaps": ["需人工对照 EventLog 原文核验。"]},
-                "logcat": {"summary": "多智能体 I/O/Binder 与 CPU/Memory 子分析摘要（候选未确认）。", "keyEvidence": [], "gaps": ["需人工对照 logcat.txt 与 AnrManager 核验。"]},
-            },
+            "primaryRootCauseHintId": primary_hint_id,
+            "primaryRootCauseDescription": top_desc[:160],
+            "supportingHintIds": supporting_hint_ids,
+            "blockingThread": blocking_thread,
+            "ownerThread": owner_thread,
+            "sourceAnalyses": structured_sources,
             "candidateChains": cleaned_chains,
             "inputEventAssessments": input_assessments,
             "anrModel": anr_model,
             "simulationSteps": sim_steps,
             "remediationSuggestions": remediation_strings,
-            "evidenceGaps": [str(g) for g in gaps if str(g).strip()],
+            "evidenceGaps": [_sanitize_slot_prose(str(g), max_chars=280) for g in gaps if str(g).strip()],
             **CONSERVATIVE_FLAGS,
         }
 
-        trace_slot = f"### 多智能体 Trace/锁专项摘要\n\n{stack_resp or '_本来源无有效结论_（多智能体未返回堆栈子分析，需人工复核 Trace 原文）。'}"
-        eventlog_slot = f"### 多智能体 EventLog / 系统资源专项摘要\n\n{cpu_resp or '_本来源无有效结论_（多智能体未返回事件日志/资源子分析，需人工复核 EventLog 原文）。'}"
-        logcat_slot = f"### 多智能体 Logcat / Binder / I/O 专项摘要\n\n{io_resp or '_本来源无有效结论_（多智能体未返回 Logcat/Binder 子分析，需人工复核 logcat.txt）。'}"
+        trace_body = stack_view["markdown"] or structured_sources["trace"]["summary"]
+        eventlog_body = cpu_view["markdown"] or structured_sources["eventLog"]["summary"]
+        logcat_body = io_view["markdown"] or structured_sources["logcat"]["summary"]
+        trace_slot = f"### 多智能体 Trace/锁专项摘要（{gid}）\n\n{trace_body}"
+        eventlog_slot = f"### 多智能体 EventLog / 系统资源专项摘要（{gid}）\n\n{eventlog_body}"
+        logcat_slot = f"### 多智能体 Logcat / Binder / I/O 专项摘要（{gid}）\n\n{logcat_body}"
+
+        blocking_lines = [f"- 候选阻塞方向：{top_desc}（仍需人工核对主线程栈与跨进程对端证据）。"]
+        if any(blocking_thread.values()):
+            blocking_lines.append(
+                f"- 阻塞线程：`{blocking_thread['name'] or 'unknown'}` (tid=`{blocking_thread['tid'] or 'null'}`), "
+                f"frame=`{blocking_thread['frame'] or 'null'}`"
+            )
+        if any(owner_thread.values()):
+            blocking_lines.append(
+                f"- 锁/资源持有线程：`{owner_thread['name'] or 'unknown'}` (tid=`{owner_thread['tid'] or 'null'}`), "
+                f"frame=`{owner_thread['frame'] or 'null'}`"
+            )
+        if primary_hint_id:
+            blocking_lines.append(f"- 主模式提示：`{primary_hint_id}`（候选，不等于最终根因）")
 
         section_bodies = {
-            "综合分析结论": f"- **ANR 类型**：`{group_anr_type}`\n- **候选概述**：{top_desc}\n- **保守声明**：以下为多智能体候选输出，未确认根因，需人工复核。",
-            "时间线": "- 请结合 `anr_reconstruction.md` 与原始 EventLog/Logcat 核对关键时间线里程碑（时间先后不等于因果）。",
-            "Trace 证据分析": stack_resp[:800] if stack_resp else "_无保留证据_（详见 Trace 槽位与原始堆栈）。",
-            "EventLog 证据分析": cpu_resp[:800] if cpu_resp else "_无保留证据_（详见 EventLog 槽位与原始事件日志）。",
-            "Logcat 与 AnrManager 证据分析": io_resp[:800] if io_resp else "_无保留证据_（详见 Logcat 槽位与 `logcat.txt`）。",
-            "直接阻塞点": f"- 候选阻塞方向：{top_desc}（仍需人工核对主线程栈与跨进程对端证据）。",
+            "综合分析结论": (
+                f"- **ANR 类型**：`{group_anr_type}`\n"
+                f"- **候选概述**：{top_desc}\n"
+                + (f"- **主模式提示**：`{primary_hint_id}`\n" if primary_hint_id else "")
+                + "- **保守声明**：以下为多智能体候选输出，未确认根因，需人工复核。"
+            ),
+            "时间线": _render_observed_timeline(recon),
+            "Trace 证据分析": trace_body[:1000],
+            "EventLog 证据分析": eventlog_body[:1000],
+            "Logcat 与 AnrManager 证据分析": logcat_body[:1000],
+            "直接阻塞点": "\n".join(blocking_lines),
             "候选根因链": _format_bullets(cleaned_chains, "当前未生成明确候选根因链，请先补证。"),
             "超时输入事件": (
                 _format_bullets(input_assessments, "未识别具体超时输入事件，区分 reason 事件与真正最早到期条目；`triggeringEvent=null`。")
